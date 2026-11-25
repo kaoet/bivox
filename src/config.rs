@@ -98,7 +98,7 @@ pub const MIN_VRCHAT_RETENTION_SECS: u32 = 1;
 /// 聊天框文本保留时长的最大值（秒）。
 ///
 /// VRChat 自身的聊天框有效期可在 VRChat 设置中配成 2–60 秒（默认 30 秒），
-/// 因此上限取 60，与 VRChat 能支持的最长有效期对齐（D45）。
+/// 因此上限取 60，与 VRChat 能支持的最长有效期对齐（D42）。
 pub const MAX_VRCHAT_RETENTION_SECS: u32 = 60;
 
 /// 对方线路默认监听的目标进程（VRChat 的 exe 文件名）。
@@ -410,7 +410,7 @@ pub struct VrchatOscConfig {
     /// 关闭时只显示当前句；没有当前句时显示最后一条定稿消息。
     pub show_history: bool,
 
-    /// 聊天框文本保留时长（秒），范围 [`MIN_VRCHAT_RETENTION_SECS`]–[`MAX_VRCHAT_RETENTION_SECS`]（D42/D45）。
+    /// 聊天框文本保留时长（秒），范围 [`MIN_VRCHAT_RETENTION_SECS`]–[`MAX_VRCHAT_RETENTION_SECS`]（D42）。
     ///
     /// 两种模式都生效：历史句的年龄上限；关闭历史句时是最后一条消息定稿后的存活时间。
     /// 当前句（未定稿）不受此限制。
@@ -1957,7 +1957,7 @@ rate = 1.25
             "port=0 应被拒绝: {err:#}"
         );
 
-        // 上限 60 秒是 VRChat 聊天框有效期可配的最大值（D45）：边界值必须被接受。
+        // 上限 60 秒是 VRChat 聊天框有效期可配的最大值（D42）：边界值必须被接受。
         for retention in ["1", "60"] {
             let config = AppConfig::from_toml_str(&format!(
                 "[api]\nkey = \"sk-test\"\n\n[vrchat.osc]\nretention_secs = {retention}\n"
