@@ -77,7 +77,7 @@ pub fn show(app: &mut BivoxApp, ui: &mut egui::Ui) {
 
     let exe_dir = app.paths.exe_dir.clone();
 
-    let mut clicked_key: Option<String> = None;
+    let mut clicked_index: Option<usize> = None;
     let mut add_new = false;
     // 新增音色后，下一次绘制把列表滚到底（新音色追加在末尾）
     let scroll_to_end = app.voice_list_scroll_to_end;
@@ -107,7 +107,7 @@ pub fn show(app: &mut BivoxApp, ui: &mut egui::Ui) {
                     if app.drafts.tts.drafts.is_empty() {
                         ui.label(egui::RichText::new("还没有自定义音色。").weak());
                     }
-                    let selected = app.selected_voice.clone();
+                    let selected = app.selected_voice;
                     for (index, draft) in app.drafts.tts.drafts.iter().enumerate() {
                         let languages = draft
                             .samples
@@ -115,7 +115,7 @@ pub fn show(app: &mut BivoxApp, ui: &mut egui::Ui) {
                             .map(|sample| sample.language.as_str())
                             .collect::<Vec<_>>()
                             .join(", ");
-                        let is_selected = selected.as_deref() == Some(draft.key.as_str());
+                        let is_selected = selected == Some(index);
                         // 新增音色后把列表滚到末尾（最后一项底部对齐）
                         let scroll_here = scroll_to_end && index + 1 == app.drafts.tts.drafts.len();
                         if tts_voice_editor::voice_item(
@@ -126,7 +126,7 @@ pub fn show(app: &mut BivoxApp, ui: &mut egui::Ui) {
                             is_selected,
                             scroll_here,
                         ) {
-                            clicked_key = Some(draft.key.clone());
+                            clicked_index = Some(index);
                         }
                     }
                 });
@@ -145,32 +145,26 @@ pub fn show(app: &mut BivoxApp, ui: &mut egui::Ui) {
                 rate: DEFAULT_SAMPLE_RATE,
             }],
         });
-        app.selected_voice = Some(key);
+        app.selected_voice = Some(app.drafts.tts.drafts.len() - 1);
         app.errors.remove(&Tab::Tts);
         // 新音色追加在列表末尾：等它真正画出来后的下一帧再把列表滚到底
         app.voice_list_scroll_to_end = true;
     }
-    if let Some(key) = clicked_key {
-        app.selected_voice = Some(key);
+    if let Some(index) = clicked_index {
+        app.selected_voice = Some(index);
     }
     // 已经用 stick_to_bottom 画过一帧（新音色出现在末尾）后清除滚动标记
     if !add_new {
         app.voice_list_scroll_to_end = false;
     }
 
-    let Some(key) = app.selected_voice.clone() else {
+    let Some(index) = app.selected_voice else {
         return;
     };
-    let Some(index) = app
-        .drafts
-        .tts
-        .drafts
-        .iter()
-        .position(|draft| draft.key == key)
-    else {
+    if index >= app.drafts.tts.drafts.len() {
         app.selected_voice = None;
         return;
-    };
+    }
 
     let mut draft = app.drafts.tts.drafts[index].clone();
     let mut delete_voice = false;
@@ -245,17 +239,13 @@ pub fn show(app: &mut BivoxApp, ui: &mut egui::Ui) {
                 });
         });
 
-    // 把编辑后的草稿写回，并处理样本移动/删除（在草稿上进行）
-    app.drafts.tts.drafts[index] = draft;
-    // 配置键名可能刚被编辑：选中状态是按「键名」记录的，必须同步更新，
-    // 否则下一帧列表找不到选中项，会取消选中并让右栏详情消失。
-    let current_key = app.drafts.tts.drafts[index].key.clone();
-    if app.selected_voice.as_deref() != Some(current_key.as_str()) {
-        app.selected_voice = Some(current_key.clone());
-    }
+    // 把编辑后的草稿写回，并处理样本移动/删除（在草稿上进行）。
     // 顶部「自定义音色」下拉若正选中这个音色，键名被改名后要跟着走，
     // 否则下一帧在下拉选项里找不到旧键名，会退化成显示原始键名。
-    if app.drafts.tts.custom_key == key && app.drafts.tts.custom_key != current_key {
+    let old_key = app.drafts.tts.drafts[index].key.clone();
+    app.drafts.tts.drafts[index] = draft;
+    let current_key = app.drafts.tts.drafts[index].key.clone();
+    if app.drafts.tts.custom_key == old_key && app.drafts.tts.custom_key != current_key {
         app.drafts.tts.custom_key = current_key.clone();
     }
     if let Some(i) = remove_sample {
@@ -267,7 +257,7 @@ pub fn show(app: &mut BivoxApp, ui: &mut egui::Ui) {
         app.errors.remove(&Tab::Tts);
         app.selected_voice = None;
         // 顶部下拉选中的就是这个被删掉的音色时，换到剩余第一个（没有则清空）
-        if app.drafts.tts.custom_key == key {
+        if app.drafts.tts.custom_key == current_key {
             app.drafts.tts.custom_key = app
                 .drafts
                 .tts

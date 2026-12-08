@@ -115,10 +115,11 @@ pub struct BivoxApp {
     pub config: AppConfig,
     /// 各页签的未保存草稿（状态与 `sync/dirty/apply` 都在 [`drafts`] 里）。
     pub drafts: Drafts,
-    /// 语音合成页左栏当前选中的自定义音色（配置键名）；`None` = 未选中。
+    /// 语音合成页左栏当前选中的自定义音色（草稿列表行号）；`None` = 未选中。
     ///
-    /// 只是界面选中态，不是配置草稿，所以不放进 [`Drafts`]。
-    pub selected_voice: Option<String>,
+    /// 只是界面选中态，不是配置草稿，所以不放进 [`Drafts`]。按行号而不是键名记录，
+    /// 因为编辑键名时可能暂时与其它草稿重名。
+    pub selected_voice: Option<usize>,
     /// 启动实时会话时发现未配置 API Key 的提示（设置页顶部显示）。
     pub api_key_notice: Option<String>,
     /// 实时页底部「打字输入」的输入框内容。
@@ -251,19 +252,31 @@ impl BivoxApp {
 
     /// 应用一份已校验的配置，并刷新依赖它的界面状态。
     fn apply_config(&mut self, config: AppConfig) {
+        // 左栏选中项是草稿行号，而音色草稿重载后会按显示名重新排序：先记下选中草稿的
+        // 键名，重载后按它找回行号（保存后不丢选择）。键名在草稿里不唯一（用户正在
+        // 编辑、还没保存）时无法定位，退回原行号，避免跳到同名草稿。
+        let selected_key = self.selected_voice.and_then(|index| {
+            let drafts = &self.drafts.tts.drafts;
+            let key = &drafts.get(index)?.key;
+            let unique = drafts.iter().filter(|draft| &draft.key == key).count() == 1;
+            unique.then(|| key.clone())
+        });
         self.config = config;
         if self.config.api.key.is_some() {
             self.api_key_notice = None;
         }
         self.sync_from_config();
-        // 选中的音色若仍存在就保留（保存后不丢选择），否则清空
-        let selected_exists = self
-            .selected_voice
-            .as_ref()
-            .is_some_and(|key| self.drafts.tts.drafts.iter().any(|draft| &draft.key == key));
-        if !selected_exists {
-            self.selected_voice = None;
-        }
+        self.selected_voice = match selected_key {
+            Some(key) => self
+                .drafts
+                .tts
+                .drafts
+                .iter()
+                .position(|draft| draft.key == key),
+            None => self
+                .selected_voice
+                .filter(|&index| index < self.drafts.tts.drafts.len()),
+        };
         // 空闲时让时间线的翻译模式立刻跟随配置（运行中的会话等 D20 重启后由 start_session 设置）。
         if self.session.is_none() {
             self.apply_translation_modes();
@@ -373,18 +386,15 @@ impl BivoxApp {
 
     /// 放弃语音合成页的全部改动：自定义音色草稿 + 顶部「当前音色」。
     pub fn reset_tts_tab(&mut self) {
-        // 放弃修改后按行号恢复左侧选中项（与编辑器里的排序/改名无关）
-        let wanted_index = self
-            .selected_voice
-            .as_ref()
-            .and_then(|key| self.drafts.tts.drafts.iter().position(|d| &d.key == key));
+        // 左侧选中项是行号，还原草稿后仍然指向同一行（D22）
         self.drafts.tts = TtsDraft::from_config(&self.config, &self.drafts.tts);
-        self.errors.remove(&Tab::Tts);
-        if let Some(index) = wanted_index
-            && let Some(draft) = self.drafts.tts.drafts.get(index)
+        if self
+            .selected_voice
+            .is_some_and(|index| index >= self.drafts.tts.drafts.len())
         {
-            self.selected_voice = Some(draft.key.clone());
+            self.selected_voice = None;
         }
+        self.errors.remove(&Tab::Tts);
     }
 
     // ---- 语音识别页 ----
