@@ -202,7 +202,7 @@ main()
 - 页签草稿：`drafts: Drafts`（`src/app/drafts.rs`）——每页一个结构化草稿（`settings` / `asr` / `tts` / `local` / `others` / `vad` + `translate_model` / `vrchat_process`），各自带 `from_config`（从配置生成）、`is_dirty`（与配置比较）、`apply_to`（写回配置）。逐字段的 `sync_*` / `*_dirty` 不再散在 `BivoxApp` 上；
 - 页签错误：`errors: BTreeMap<Tab, String>`（页内红字，`error_for(tab)` 取用）与 `config_write_error`（不归属任何页签的写回失败，走顶部横幅）；
 - 打字输入：`typed_input`（输入框内容）、`typed_input_error`（行内错误）；提交通过 `PipelineSessionHandle::speak_typed` 走命令通道；
-- 音色编辑的界面选中态：`selected_voice`、`voice_list_scroll_to_end`（只是 UI 状态，不属于配置草稿）；
+- 音色编辑的界面选中态：`selected_voice`、`voice_list_scroll_to_end`；底部日志是否展开：`log_expanded`（都只是 UI 状态，不属于配置草稿）；
 - 展示：`timeline`、`log`、`vad_active` / `vad_active_others`、顶栏两条电平的平滑值 `mic_level` / `others_level`（`audio::meter::MeterSmoother`）、其余横幅字段（`startup_error` / `config_reload_error` / `pipeline_warning` / `pipeline_error` / `crash`，绘制在 `gui/banners.rs`）；
 - 生命周期：`closing`。
 
@@ -217,7 +217,7 @@ main()
 3. `pump_meters()`：读取 handle 的两条电平，做快起慢落平滑；运行中按 ~30fps 请求重绘；
 4. 保存当前 `egui::Context`（热重启时用来请求重绘）；
 5. `request_close()`：处理关窗（见 3.5）；
-6. 绘制顶栏、底部日志面板（可拖拽高度）、CentralPanel 中的页签。
+6. 绘制顶栏、底部日志面板（可拖拽高度、可折叠隐藏）、CentralPanel 中的页签。
 
 页签顺序固定为：实时 / 音频 / 自己 / 他人 / 语音识别 / 语音合成 / VRChat / 翻译 / 设置（D38）。
 
@@ -583,7 +583,7 @@ TTS 返回的 22050Hz PCM16 进入 `AudioPlaybackHandle` 的队列；输出设�
 ## 12. GUI 结构
 
 - 顶栏：麦克风/他人侦听图标开关 + 20 段电平条（VAD 合并配色，D43）、会话状态灯、开始/停止、清除 VRChat 聊天框（需启用 OSC，D44）、版本号；不再显示应用名与副标题。线路关闭时电平条整体隐藏但保留 100×14 位置，避免布局跳动。
-- 底部日志面板：可拖拽高度（默认 180，最小 60），等宽字体、按级别着色，只渲染最近 500 行。
+- 底部日志面板：可拖拽高度（默认 180，最小 60）、可折叠隐藏（页签区域与日志之间一条占满宽度的细箭头条切换；收起后该条落在窗口底部）；等宽字体、按级别着色，只渲染最近 500 行。
 - 中央页签：
 
 | 页签 | 职责 | 关键行为 |

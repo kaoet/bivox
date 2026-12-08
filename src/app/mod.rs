@@ -165,6 +165,8 @@ pub struct BivoxApp {
     /// 运行期崩溃信息（panic 钩子写入）。
     pub crash: Option<String>,
     pub log: VecDeque<LogLine>,
+    /// 底部日志面板是否展开（只是界面状态，不写入配置；由日志面板边界的细箭头条切换）。
+    pub log_expanded: bool,
     /// 已经收到关闭请求、正在收尾。
     pub closing: bool,
 }
@@ -218,6 +220,7 @@ impl BivoxApp {
             startup_error,
             crash: None,
             log: VecDeque::new(),
+            log_expanded: true,
             closing: false,
         };
         app.sync_from_config();
@@ -1205,12 +1208,26 @@ impl eframe::App for BivoxApp {
 
         // 面板顺序：先上/下，最后 CentralPanel。
         egui::Panel::top("bivox_toolbar").show(ui, |ui| gui::toolbar::show(self, ui));
-        // 日志面板高度可拖拽调整（分割线在日志面板上边缘）
-        egui::Panel::bottom("bivox_log")
-            .resizable(true)
-            .default_size(180.0)
-            .min_size(60.0)
-            .show(ui, |ui| gui::log_panel::show(self, ui));
+        // 日志面板：细箭头条放在页签区域与日志之间（收起后落在窗口底部），切换展开/折叠（D7）；
+        // 展开时日志面板的上边缘仍可拖拽调整高度。
+        if self.log_expanded {
+            egui::Panel::bottom("bivox_log")
+                .resizable(true)
+                .default_size(180.0)
+                .min_size(60.0)
+                .show(ui, |ui| gui::log_panel::show(self, ui));
+        }
+        let log_expanded = self.log_expanded;
+        let mut toggle_log = false;
+        egui::Panel::bottom("bivox_log_toggle")
+            .frame(egui::Frame::NONE.fill(ui.visuals().panel_fill))
+            .exact_size(gui::log_panel::TOGGLE_HEIGHT)
+            .show(ui, |ui| {
+                toggle_log = gui::log_panel::collapse_toggle(ui, log_expanded);
+            });
+        if toggle_log {
+            self.log_expanded = !self.log_expanded;
+        }
         egui::CentralPanel::default().show(ui, |ui| self.central(ui));
     }
 }
