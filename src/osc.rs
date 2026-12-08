@@ -669,9 +669,9 @@ mod tests {
         runtime.on_event(asr_end_event("一"), start + Duration::from_secs(2));
         assert!(is_text(&recv_packet(&listener), "一"));
 
-        // 第二句在 +3.5s 定稿：没有当前句，历史按新→旧。
+        // 第二句在 +3.5s 定稿：没有当前句，历史按旧→新（新句在底部）。
         runtime.on_event(asr_end_event("二"), start + Duration::from_millis(3500));
-        assert!(is_text(&recv_packet(&listener), "二\n一"));
+        assert!(is_text(&recv_packet(&listener), "一\n二"));
 
         // +7.01s：第一句超过 5 秒，只剩第二句。
         runtime.tick(start + Duration::from_millis(7010));
@@ -773,11 +773,11 @@ mod tests {
         assert!(is_text(&recv_packet(&listener), ""));
         assert!(is_typing(&recv_packet(&listener), false));
 
-        // 两句定稿后按「新 → 旧」显示历史句。
+        // 两句定稿后按「旧 → 新」显示历史句。
         runtime.on_event(asr_end_event("一"), start + Duration::from_secs(2));
         assert!(is_text(&recv_packet(&listener), "一"));
         runtime.on_event(asr_end_event("二"), start + Duration::from_secs(3));
-        assert!(is_text(&recv_packet(&listener), "二\n一"));
+        assert!(is_text(&recv_packet(&listener), "一\n二"));
 
         // 手动清除：立即空串，并关闭 typing。
         runtime.force_clear(start + Duration::from_secs(4));

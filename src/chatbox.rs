@@ -8,7 +8,7 @@
 //! - 优先级：当前句 → 最近历史句 → 第二近 → …；历史句只在 `age ≤ retention` 时参与；
 //! - 从 144 UTF-16 码元 / 9 个显示行出发逐句装填；整句放不下就按剩余配额截断
 //!   （保尾 + 前导 `…`）后停止，因此至多一条句子被截断；
-//! - 显示顺序为「当前句在上，历史向下越来越旧」；关闭历史句时最多装 1 块；
+//! - 显示顺序为「最旧的历史句在上，当前句在下」；关闭历史句时最多装 1 块；
 //! - 双语每句是一个块（译文\n原文），剩余行数为奇数时译文多一行；保留软借用。
 //!
 //! 截断规则（2026-11-09 实测后）：
@@ -109,12 +109,13 @@ pub fn compose(view: &SpeakerView<'_>, options: ChatboxOptions, now: Instant) ->
     finish(blocks)
 }
 
-fn finish(blocks: Vec<String>) -> ChatboxText {
+fn finish(mut blocks: Vec<String>) -> ChatboxText {
     if blocks.is_empty() {
-        ChatboxText::Clear
-    } else {
-        ChatboxText::Text(blocks.join("\n"))
+        return ChatboxText::Clear;
     }
+    // 装填按优先级（当前句 → 新 → 旧），显示按自然阅读顺序（旧 → 新，当前句在底部）。
+    blocks.reverse();
+    ChatboxText::Text(blocks.join("\n"))
 }
 
 /// 把一个消息块装入剩余预算；放不下时按剩余配额截断。
@@ -817,7 +818,7 @@ mod tests {
     }
 
     #[test]
-    fn history_renders_current_then_newest_history() {
+    fn history_renders_oldest_first_with_current_last() {
         let mut timeline = Timeline::default();
         let t0 = Instant::now();
         finalize(&mut timeline, "一号", t0);
@@ -835,8 +836,8 @@ mod tests {
         let now = t0 + Duration::from_secs(2);
         assert_eq!(
             compose_with(&timeline, VrchatDisplay::Source, true, 30, now),
-            ChatboxText::Text("当前\n二号\n一号".to_string()),
-            "当前句在上，历史向下越来越旧"
+            ChatboxText::Text("一号\n二号\n当前".to_string()),
+            "旧句在上，当前句在底部"
         );
         assert_eq!(
             compose_with(&timeline, VrchatDisplay::Source, false, 30, now),
@@ -931,7 +932,8 @@ mod tests {
         else {
             panic!("expected text");
         };
-        assert!(text.starts_with("当前\n…"), "{text}");
+        assert!(text.starts_with('…'), "{text}");
+        assert!(text.ends_with("\n当前"), "当前句在底部: {text}");
         assert!(text.contains('A'));
         assert!(!text.contains("一号"), "截断后不再装更旧的历史句: {text}");
         assert!(utf16_len(&text) <= CHATBOX_MAX_UTF16_UNITS, "{text}");
@@ -1002,12 +1004,12 @@ mod tests {
         };
         let lines: Vec<_> = text.lines().collect();
         assert_eq!(lines.len(), CHATBOX_MAX_LINES, "{text}");
-        assert_eq!(&lines[..4], &["C1", "C2", "C3", "C4"], "{text}");
-        // 剩余 5 行：译文 3 行、原文 2 行（奇数给译文多一行）。
-        assert_eq!(lines[6], "T4", "{text}");
-        assert_eq!(lines[8], "S4", "{text}");
-        assert!(lines[4].starts_with('…'), "{text}");
-        assert!(lines[7].starts_with('…'), "{text}");
+        // 历史句在上、当前句在下；剩余 5 行：译文 3 行、原文 2 行（奇数给译文多一行）。
+        assert_eq!(&lines[5..], &["C1", "C2", "C3", "C4"], "{text}");
+        assert_eq!(lines[2], "T4", "{text}");
+        assert_eq!(lines[4], "S4", "{text}");
+        assert!(lines[0].starts_with('…'), "{text}");
+        assert!(lines[3].starts_with('…'), "{text}");
     }
 
     #[test]
@@ -1047,10 +1049,11 @@ mod tests {
         };
         let lines: Vec<_> = text.lines().collect();
         assert_eq!(lines.len(), CHATBOX_MAX_LINES, "{text}");
-        // 译文只有 2 行，不截断；原文借用剩下的 3 行。
-        assert_eq!(&lines[4..6], &["T1", "T2"], "{text}");
-        assert!(lines[6].starts_with('…'), "{text}");
-        assert_eq!(lines[8], "S10", "{text}");
+        // 历史句在上、当前句在下；译文只有 2 行，不截断，原文借用剩下的 3 行。
+        assert_eq!(&lines[..2], &["T1", "T2"], "{text}");
+        assert!(lines[2].starts_with('…'), "{text}");
+        assert_eq!(lines[4], "S10", "{text}");
+        assert_eq!(&lines[5..], &["C1", "C2", "C3", "C4"], "{text}");
     }
 
     #[test]
@@ -1082,7 +1085,7 @@ mod tests {
         let now = t0 + Duration::from_secs(2);
         assert_eq!(
             compose_with(&timeline, VrchatDisplay::Bilingual, true, 30, now),
-            ChatboxText::Text("源2\n译1\n源1".to_string()),
+            ChatboxText::Text("译1\n源1\n源2".to_string()),
             "当前句只有原文时，历史句仍带着译文显示"
         );
         assert_eq!(
@@ -1113,7 +1116,7 @@ mod tests {
                 30,
                 t0 + Duration::from_secs(3)
             ),
-            ChatboxText::Text("译2\n源2\n译1\n源1".to_string()),
+            ChatboxText::Text("译1\n源1\n译2\n源2".to_string()),
             "迟到的译文定稿后自动反映到当前块"
         );
     }
