@@ -21,6 +21,9 @@ pub const DEFAULT_WORKSPACE_HOST: &str = "dashscope.aliyuncs.com";
 /// 实时识别模型默认值。
 pub const DEFAULT_ASR_MODEL: &str = "qwen-audio-3.1-asr-flash-streaming";
 
+/// 本地识别模型目录（相对程序目录；随发布包分发）。
+pub const LOCAL_ASR_MODEL_DIR: &str = "models/x-asr";
+
 /// 识别语言列表默认值（有序，首个为默认；`[self]` 与 `[others]` 共用这个默认值）。
 pub const DEFAULT_ASR_LANGUAGE: &str = "zh";
 
@@ -152,29 +155,54 @@ impl Default for ApiConfig {
     }
 }
 
+/// `[asr] provider`：识别引擎。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AsrProvider {
+    /// 百炼云端实时识别：多语种、支持预编译热词，需要 API Key。
+    Bailian,
+    /// 本地 X-ASR 模型：中英双语、离线、不支持热词。
+    #[default]
+    Local,
+}
+
+impl AsrProvider {
+    /// 界面上显示的名字。
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Bailian => "百炼云端",
+            Self::Local => "本地模型",
+        }
+    }
+}
+
 /// `[asr]`：实时语音识别中**两条线路共用**的部分。
 ///
 /// 语言列表不在这里：每条线路各有一份（`[self] languages` / `[others] languages`）。
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct AsrConfig {
-    /// 实时识别模型 ID；必须非空。我方与对方线路共用。
+    /// 识别引擎：`local`（默认，本地模型）或 `bailian`（百炼云端）。
+    pub provider: AsrProvider,
+
+    /// 百炼云端模型 ID；必须非空。我方与对方线路共用。
     ///
-    /// 更换模型会改变预编译热词列表的归属。
+    /// 只在 `provider = "bailian"` 时使用；切换模型会改变预编译热词列表的归属。
     pub model: String,
 
     /// 预编译热词列表，空 = 不使用热词。我方与对方线路共用一个词表。
     ///
-    /// 词条丢弃空项、去重保序；权重固定 50（超级热词）；最多
-    /// [`MAX_ASR_HOTWORDS`] 条；单条含非 ASCII 字符时 ≤ [`MAX_HOTWORD_CHARS`]
-    /// 字符，纯 ASCII 时 ≤ [`MAX_ASCII_HOTWORD_WORDS`] 个空格分隔片段。
-    /// 会话启动时同步为百炼预编译热词列表（D31）。
+    /// 只对 `provider = "bailian"` 生效；词条丢弃空项、去重保序；权重固定 50
+    /// （超级热词）；最多 [`MAX_ASR_HOTWORDS`] 条；单条含非 ASCII 字符时
+    /// ≤ [`MAX_HOTWORD_CHARS`] 字符，纯 ASCII 时 ≤ [`MAX_ASCII_HOTWORD_WORDS`]
+    /// 个空格分隔片段。会话启动时同步为百炼预编译热词列表（D31）。
     pub hotwords: Vec<String>,
 }
 
 impl Default for AsrConfig {
     fn default() -> Self {
         Self {
+            provider: AsrProvider::Local,
             model: DEFAULT_ASR_MODEL.to_string(),
             hotwords: Vec::new(),
         }
@@ -758,6 +786,22 @@ impl AppConfig {
         self.resolve_path(&self.cache.file)
     }
 
+    /// 本地识别模型目录（随发布包分发，默认 `models/x-asr`）。
+    pub fn local_asr_model_dir(&self) -> PathBuf {
+        self.resolve_path(Path::new(LOCAL_ASR_MODEL_DIR))
+    }
+
+    /// 当前配置是否需要百炼 API Key。
+    ///
+    /// 只有本地识别、且不翻译、不合成时才不需要：其余功能（云端识别、翻译、
+    /// TTS 与音色复刻）都要访问百炼。
+    pub fn requires_api_key(&self) -> bool {
+        self.asr.provider == AsrProvider::Bailian
+            || self.local.translate
+            || self.others.translate
+            || self.local.tts
+    }
+
     /// `[tts] voice` 中引用的自定义音色名（`custom:<name>` 的 `<name>`）。
     pub fn custom_voice_name(&self) -> Option<&str> {
         self.tts
@@ -1153,6 +1197,11 @@ mod tests {
             "未配置 workspace_host 时应使用百炼通用域名"
         );
         assert_eq!(config.asr.model, DEFAULT_ASR_MODEL);
+        assert_eq!(
+            config.asr.provider,
+            AsrProvider::Local,
+            "默认使用本地识别，不需要 API Key"
+        );
         assert_eq!(config.local.languages, vec!["zh".to_string()]);
         assert!(config.local.mic, "默认采集麦克风");
         assert!(!config.local.translate, "默认不翻译我方文本");
@@ -1293,6 +1342,49 @@ words = 10
         assert_eq!(config.audio.input_device.as_deref(), Some("Microphone"));
         assert_eq!(config.audio.output_device.as_deref(), Some("CABLE Input"));
         assert_eq!(config.chunking.words, 10);
+    }
+
+    #[test]
+    fn asr_provider_round_trips_and_rejects_unknown() {
+        let cloud = AppConfig::from_toml_str(
+            "[api]\nkey = \"sk-test\"\n[asr]\nprovider = \"bailian\"\nmodel = \"m\"\n",
+        )
+        .unwrap();
+        assert_eq!(cloud.asr.provider, AsrProvider::Bailian);
+        let out = cloud.to_toml_string().unwrap();
+        assert!(out.contains("provider = \"bailian\""), "{out}");
+
+        // 默认（local）不落盘
+        let local = AppConfig::from_toml_str("[api]\nkey = \"sk-test\"\n").unwrap();
+        assert!(
+            !local.to_toml_string().unwrap().contains("provider"),
+            "默认值不应写回"
+        );
+
+        let err =
+            AppConfig::from_toml_str("[api]\nkey = \"sk-test\"\n[asr]\nprovider = \"openai\"\n")
+                .unwrap_err();
+        assert!(format!("{err:#}").contains("provider"), "{err:#}");
+    }
+
+    #[test]
+    fn api_key_is_required_only_for_cloud_translate_or_tts() {
+        let mut config = AppConfig::default();
+        assert!(config.requires_api_key(), "默认开启 TTS，需要 Key");
+
+        config.local.tts = false;
+        assert!(!config.requires_api_key(), "纯本地识别不需要 Key");
+
+        config.local.translate = true;
+        assert!(config.requires_api_key(), "翻译需要 Key");
+        config.local.translate = false;
+
+        config.others.translate = true;
+        assert!(config.requires_api_key(), "他人线路翻译也需要 Key");
+        config.others.translate = false;
+
+        config.asr.provider = AsrProvider::Bailian;
+        assert!(config.requires_api_key(), "云端识别需要 Key");
     }
 
     #[test]

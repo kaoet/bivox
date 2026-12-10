@@ -13,7 +13,7 @@ use tokio::sync::mpsc;
 use crate::audio::device::AudioDeviceManager;
 use crate::audio::meter::MeterSmoother;
 use crate::config::{
-    AppConfig, CUSTOM_VOICE_PREFIX, DEFAULT_VOICE, TranslateGranularity, VrchatDisplay,
+    AppConfig, AsrProvider, CUSTOM_VOICE_PREFIX, DEFAULT_VOICE, TranslateGranularity, VrchatDisplay,
 };
 use crate::config_edit;
 use crate::events::{OthersLineState, OthersStatus, PipelineEvent, SessionState, Speaker};
@@ -828,11 +828,20 @@ impl BivoxApp {
         if self.session.is_some() {
             return;
         }
-        // 未配置 Key 不算配置无效：配置本身是合法的，只是还不能启动实时会话。
-        if self.config.api.key.as_deref().is_none_or(str::is_empty) {
+        // 未配置 Key 不算配置无效：配置本身是合法的，只是还不能启动需要 Key 的功能。
+        if self.config.requires_api_key()
+            && self.config.api.key.as_deref().is_none_or(str::is_empty)
+        {
             self.tab = Tab::Settings;
-            self.api_key_notice = Some("尚未配置 API Key；填写后即可开始实时会话。".to_string());
-            info!("未配置 API Key，已跳转到设置页");
+            self.api_key_notice = Some(
+                if self.config.asr.provider == AsrProvider::Bailian {
+                    "百炼云端识别需要 API Key；也可以把「语音识别」页的引擎切到本地模型。"
+                } else {
+                    "已启用翻译或语音合成，它们需要百炼 API Key；关闭后可以只用本地识别。"
+                }
+                .to_string(),
+            );
+            info!("当前功能需要 API Key，已跳转到设置页");
             return;
         }
         self.api_key_notice = None;
@@ -1213,6 +1222,7 @@ fn config_signature(config: &AppConfig) -> String {
         "key={:?}\n\
          host={}\n\
          asr={}\n\
+         asr.provider={:?}\n\
          hotwords={:?}\n\
          self.mic={}\n\
          self.langs={:?}\n\
@@ -1236,6 +1246,7 @@ fn config_signature(config: &AppConfig) -> String {
         config.api.key,
         config.api.workspace_host,
         config.asr.model,
+        config.asr.provider,
         config.asr.hotwords,
         config.local.mic,
         config.local.languages,
@@ -1647,6 +1658,18 @@ hotwords = ["原神"]
         let base = crate::config::AppConfig::from_toml_str(toml).unwrap();
         let changed = crate::config::AppConfig::from_toml_str(
             &toml.replace(r#"["原神"]"#, r#"["原神", "Kaoet"]"#),
+        )
+        .unwrap();
+
+        assert_ne!(config_signature(&base), config_signature(&changed));
+    }
+
+    #[test]
+    fn config_signature_detects_asr_provider_changes() {
+        // 切换识别引擎会改变会话行为，必须计入指纹（D20）。
+        let base = crate::config::AppConfig::from_toml_str("[api]\nkey = \"sk-test\"\n").unwrap();
+        let changed = crate::config::AppConfig::from_toml_str(
+            "[api]\nkey = \"sk-test\"\n[asr]\nprovider = \"bailian\"\n",
         )
         .unwrap();
 

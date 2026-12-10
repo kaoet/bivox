@@ -27,7 +27,7 @@ use crate::audio::playback::AudioPlaybackEngine;
 use crate::client::AsrEvent;
 use crate::client::qwen_mt::QwenMtClient;
 use crate::client::qwen_tts::{QwenTtsClient, QwenTtsConfig, TtsChunkRequest};
-use crate::config::AppConfig;
+use crate::config::{AppConfig, AsrProvider};
 use crate::events::{PipelineEvent, SessionState, Speaker};
 use crate::language::canonical_language;
 use crate::pipeline::asr_line::{self, AsrLine, AsrLineParams};
@@ -451,11 +451,22 @@ pub async fn run(
         repaint.request_repaint();
     };
 
-    let api_key = config
-        .api
-        .key
-        .clone()
-        .ok_or_else(|| anyhow::anyhow!("未配置 API Key，请在「设置」页填写"))?;
+    let api_key = match (&config.api.key, config.requires_api_key()) {
+        (Some(key), _) => key.clone(),
+        (None, true) => {
+            return Err(anyhow::anyhow!(
+                "未配置 API Key，请在「设置」页填写（云端识别、翻译、语音合成都需要它）"
+            ));
+        }
+        (None, false) => String::new(),
+    };
+
+    // 本地识别引擎尚未接入（M3）；在此之前明确报错，避免静默回退到云端。
+    if config.asr.provider == AsrProvider::Local {
+        return Err(anyhow::anyhow!(
+            "本地识别引擎尚未接入；请先在「语音识别」页把引擎切回「百炼云端」"
+        ));
+    }
 
     // 解析生效音色：系统音色原样返回；`custom:<名字>` 会把所有语言样本并行注册好（可能上传，耗时不定）。
     // `[self] tts = false` 时完全不解析音色（也不上传复刻），只上屏。
@@ -474,8 +485,13 @@ pub async fn run(
         return Ok(());
     }
 
-    // 预编译热词（D31）：首次创建/词表变化时会上传并等待部署，失败只降级不阻断会话。
-    let hotwords = crate::asr::resolve_vocabulary(&config).await;
+    // 预编译热词（D31）：只对百炼识别生效；本地档不支持热词。
+    let hotwords = if config.asr.provider == AsrProvider::Bailian {
+        crate::asr::resolve_vocabulary(&config).await
+    } else {
+        log::info!("本地识别：不使用预编译热词");
+        crate::asr::VocabularyResolution::default()
+    };
     if let Some(warning) = &hotwords.warning {
         log::warn!("⚠️ 预编译热词：{warning}");
         emit(PipelineEvent::Warning {

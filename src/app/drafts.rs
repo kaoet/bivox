@@ -12,8 +12,8 @@
 use std::path::PathBuf;
 
 use crate::config::{
-    AppConfig, CUSTOM_VOICE_PREFIX, DEFAULT_VOICE, normalize_hotwords, normalize_languages,
-    normalize_target,
+    AppConfig, AsrProvider, CUSTOM_VOICE_PREFIX, DEFAULT_VOICE, normalize_hotwords,
+    normalize_languages, normalize_target,
 };
 use crate::voice::editor::{self, VoiceDraft};
 
@@ -100,6 +100,7 @@ impl SettingsDraft {
 /// `[asr]`（语音识别页）。
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct AsrDraft {
+    pub provider: AsrProvider,
     pub model: String,
     /// 多行文本，一行一个热词。
     pub hotwords: String,
@@ -108,6 +109,7 @@ pub struct AsrDraft {
 impl AsrDraft {
     pub(super) fn from_config(config: &AppConfig) -> Self {
         Self {
+            provider: config.asr.provider,
             model: config.asr.model.clone(),
             hotwords: config.asr.hotwords.join("\n"),
         }
@@ -120,10 +122,13 @@ impl AsrDraft {
     }
 
     pub fn is_dirty(&self, config: &AppConfig) -> bool {
-        self.model.trim() != config.asr.model || self.hotwords_list() != config.asr.hotwords
+        self.provider != config.asr.provider
+            || self.model.trim() != config.asr.model
+            || self.hotwords_list() != config.asr.hotwords
     }
 
     pub fn apply_to(&self, config: &mut AppConfig) {
+        config.asr.provider = self.provider;
         config.asr.model = self.model.trim().to_string();
         config.asr.hotwords = self.hotwords_list();
     }
@@ -342,6 +347,7 @@ model = "mt-test"
         // 刚从配置生成时都不脏
         assert!(!drafts.settings.is_dirty(&config));
         assert!(!drafts.asr.is_dirty(&config));
+        assert_eq!(drafts.asr.provider, config.asr.provider);
         assert!(!drafts.tts.is_dirty(&config));
         assert!(!drafts.local.is_dirty(&config));
         assert!(!drafts.others.is_dirty(&config));
@@ -359,6 +365,7 @@ model = "mt-test"
         assert_eq!(target.api.key, config.api.key);
         assert_eq!(target.api.workspace_host, config.api.workspace_host);
         assert_eq!(target.asr.model, config.asr.model);
+        assert_eq!(target.asr.provider, config.asr.provider);
         assert_eq!(target.asr.hotwords, config.asr.hotwords);
         assert_eq!(target.local.languages, config.local.languages);
         assert_eq!(target.local.target, config.local.target);
@@ -376,6 +383,20 @@ model = "mt-test"
         assert!(!asr.is_dirty(&config), "空行不算改动（D32）");
         asr.hotwords.push_str("新词");
         assert!(asr.is_dirty(&config));
+    }
+
+    #[test]
+    fn changing_asr_provider_marks_the_tab_dirty_and_writes_back() {
+        let config = sample_config();
+        let mut asr = AsrDraft::from_config(&config);
+        assert!(!asr.is_dirty(&config));
+
+        asr.provider = AsrProvider::Bailian;
+        assert!(asr.is_dirty(&config), "切换引擎应让本页变脏");
+
+        let mut target = AppConfig::default();
+        asr.apply_to(&mut target);
+        assert_eq!(target.asr.provider, AsrProvider::Bailian);
     }
 
     #[test]
