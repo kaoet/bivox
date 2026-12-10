@@ -14,11 +14,11 @@ Bivox 是一个 Windows 10/11 x64 桌面应用：采集麦克风音频，实时�
 
 - 纯 GUI（egui/eframe），便携模式：配置、缓存、日志都在 exe 同目录（D4）；
 - 内部全异步：tokio runtime 跑后台任务，eframe 占主线程（D5）；
-- 四个二进制：`bivox.exe`（GUI 主程序）与 `admin.exe` / `vad_debug.exe` / `loopback_debug.exe` 三个调试 CLI（都不随发布包分发，D19）；
+- 三个二进制：`bivox.exe`（GUI 主程序）与 `admin.exe` / `loopback_debug.exe` 两个调试 CLI（都不随发布包分发，D19）；
 - 外部依赖：阿里云百炼 DashScope 的 Qwen-Audio 实时 ASR/TTS WebSocket 接口、声音复刻 HTTP 接口，以及 ASR 预编译热词管理 HTTP 接口（D31）；
 - 翻译模式（`[self] translate`，D25）：ASR/打字文本先经 `qwen-mt-flash` 翻译成目标语言，再用目标语言音色合成，字幕以「译文 + 原文」双语呈现（M2，D26；独立 GUI 翻译页是 M3）；
 - VRChat OSC 聊天框（`[vrchat.osc]`，D33/D42）：会话事件额外喂给独立后台任务，按固定 1 秒文本间隔、typing 跳变、可配置的历史句窗口（默认保留最近 30 秒）更新本机 `127.0.0.1:9000` 的 ChatBox；
-- 他人线路（`[others]`，D36/D40）：独立 tokio 任务用进程环回采集 VRChat 的音频 → 本地 VAD → 第二条 ASR，文本只进时间线上屏（不发 OSC、不做 TTS）；进程不可达时按退避自动重连，不影响会话；
+- 他人线路（`[others]`，D36/D40）：独立 tokio 任务用进程环回采集 VRChat 的音频 → 第二条 ASR，文本只进时间线上屏（不发 OSC、不做 TTS）；进程不可达时按退避自动重连，不影响会话；
 - 没有本地语音模型，运行必须联网并配置 API Key。
 
 ### 数据流
@@ -27,15 +27,14 @@ Bivox 是一个 Windows 10/11 x64 桌面应用：采集麦克风音频，实时�
 麦克风
   └─ cpal 采集（设备原生采样率/声道）
        └─ 单声道 + 重采样到 16kHz PCM16，按 ~100ms 切块
-            └─ 本地 VAD 发送门控（可选，默认开）
-                 └─ ASR：WebSocket 双向流式 run-task
+                             └─ ASR：WebSocket 双向流式 run-task
                       └─ 识别句子事件（text / is_sentence_end / sentence_id）
                            ├─ 语言判定（本地，逐 TTS task）
                            ├─ 流式文本分块（标点/词数阈值）
                            │    └─ TTS：每句一个 run-task，continue-task 流式送文本
                            │         └─ 返回 PCM 22050Hz binary 帧
                            │              └─ 播放队列 + 重采样到设备采样率 → 扬声器
-                           └─ 事件泵：字幕 / 状态 / VAD / 错误 → egui 界面
+                           └─ 事件泵：字幕 / 状态 / 错误 → egui 界面
 ```
 
 实时页打字输入 ──(TypedInput 命令通道)──▶ 会话调度循环
@@ -61,7 +60,7 @@ VRChat OSC 聊天框（D33）：
 关键取舍：
 
 - **低延迟优先**：不等整句识别结束，ASR 文本一稳定就分块送 TTS；语言判定在每句首个 chunk 前完成并冻结。
-- **本地只做“轻”处理**：Silero VAD（ONNX 推理，模型随 exe 分发）、语言脚本统计、文本分块都是纯本地、无网络的逻辑；识别与合成全部交给云端。
+- **本地只做“轻”处理**：语言脚本统计、文本分块都是纯本地、无网络的逻辑；识别与合成全部交给云端。
 - **UI 与后台解耦**：后台只通过事件通道汇报，UI 不直接碰音频流或网络任务（D6）。
 
 ---
@@ -97,16 +96,13 @@ src/
 │   ├── process_capture.rs  进程环回采集线程：PID 发现、100ms 攒块、墙钟补静音（D36）
 │   ├── playback.rs      cpal 播放队列 + 重采样
 │   ├── resampler.rs     rubato FFT 重采样封装
-│   ├── silero.rs        Silero VAD 模型加载 + 帧级语音概率（ONNX Runtime）
-│   ├── vad.rs           VAD 门控状态机（起音/保持/发送决策）+ 帧检测器 trait
-│   └── vad_thread.rs    独立 VAD 线程（采集 chunk → 门控 → ASR）
 ├── client/
 │   ├── ws.rs            鉴权建连、Ping 保活、指数退避重连的公共骨架
 │   ├── qwen_asr.rs      Qwen-Audio 实时流式识别
 │   ├── qwen_tts.rs      Qwen-Audio-TTS 流式合成
 │   └── qwen_mt.rs       机器翻译（qwen-mt-flash，OpenAI 兼容 HTTP）
 ├── pipeline/
-│   ├── asr_line.rs      识别线路接线：chunk → VAD 线程 → ASR 任务 → AsrEvent（两条线路共用）
+│   ├── asr_line.rs      识别线路接线：chunk → 电平 tap → ASR 任务 → AsrEvent（两条线路共用）
 │   ├── self_line.rs     我方调度：ASR → 语言判定 → 分块 → 翻译/TTS/字幕 + 打字输入
 │   ├── others_line.rs   他人线路：进程环回采集 → ASR → 只上屏；自带退避重连（D40）
 │   ├── chunker.rs       流式文本分块（含翻译模式 ChunkPolicy）
@@ -121,7 +117,7 @@ src/
 ├── gui/
 │   ├── toolbar.rs       顶栏布局：麦克风/他人开关与电平条、状态、开始/停止、清除聊天框、版本号（D43/D44）
 │   ├── theme.rs         通用配色（错误/告警/正常/提示），各页签共用
-│   ├── meter.rs         顶栏图标开关 + 20 段电平条（VAD 合并配色，D43）
+│   ├── meter.rs         顶栏图标开关 + 20 段电平条（D43）
 │   ├── banners.rs       顶部横幅：崩溃 / 启动 / 配置 / 他人线路状态 / 运行告警 / 管线错误
 │   ├── realtime_tab.rs  实时页：气泡时间线的列表（滚动、空状态），单条气泡在 `bubble`
 │   ├── bubble.rs        单条消息气泡：左右分侧、宽度贴合、原文/译文两行、外侧语言代码（D16/D26/D39）
@@ -143,7 +139,6 @@ src/
 │   └── mod.rs           GUI 组件入口
 ├── bin/
 │   ├── admin.rs         调试 CLI：参数解析 + 终端输出
-│   ├── vad_debug.rs     VAD 调参工具（麦克风/录音重放）
 │   └── loopback_debug.rs 进程环回采集调试：逐秒电平 + WAV（D36）
 └── build.rs             把 assets/bivox.ico 写入 exe 资源
 ```
@@ -153,11 +148,11 @@ src/
 | `app` | 应用状态与所有 GUI 操作的编排；唯一同时接触 UI 与后台任务的地方 | 依赖几乎全部下层模块 |
 | `gui` | 只负责绘制和把用户操作转成 `BivoxApp` 方法调用 | 依赖 `app` 状态 |
 | `pipeline::session` | 一次实时会话的编排：建连、设备、音色、翻译 worker、生命周期与收尾 | 依赖 audio/client/voice/asr + `asr_line` / `self_line` |
-| `pipeline::asr_line` | 「chunk → VAD → ASR」的共用接线，产出 `AsrEvent` 流 | 依赖 audio/client |
+| `pipeline::asr_line` | 「chunk → 电平 tap → ASR」的共用接线，产出 `AsrEvent` 流 | 依赖 audio/client |
 | `pipeline::self_line` | 我方文本流转：语言判定、分块、翻译、TTS 边界、打字输入 | 依赖 client/chunker/translator/voice/language |
 | `pipeline::others_line` | 他人线路：进程环回采集 → 识别 → 只上屏，自带退避重连 | 依赖 audio/process_capture + `asr_line` + language |
 | `client` | 协议实现；不感知 GUI，通过 channel 上报 | 依赖 `ws` 骨架与 `language` |
-| `audio` | 采集/播放/VAD；不感知 GUI | 独立 |
+| `audio` | 采集/播放/电平；不感知 GUI | 独立 |
 | `voice` | 配置 → 音色解析/注册/缓存 | 依赖 config + `cache` + 自身 HTTP 客户端 |
 | `asr` | 预编译热词注册与管理 API；不感知 GUI | 依赖 config + `cache` + `http` |
 | `timeline` | 对话时间线归约（两条线路的消息、翻译、打字、去重） | 独立，纯逻辑 |
@@ -166,7 +161,7 @@ src/
 | `config`/`config_edit` | 配置模型与安全写回 | 独立（config_edit 依赖 config 校验） |
 | `events` | 跨线程数据结构 | 被 app 与 pipeline 共用 |
 
-四个 bin 共用同一个 lib。`admin` 只使用 `config`、`voice::{api, admin}`、`asr::{api, admin}`，不启动 GUI、不读写缓存；`vad_debug` / `loopback_debug` 只用 `audio` 与 `config`（VAD 调参、进程环回采集），不联网、不需要 API Key。
+三个 bin 共用同一个 lib。`admin` 只使用 `config`、`voice::{api, admin}`、`asr::{api, admin}`，不启动 GUI、不读写缓存；`loopback_debug` 只用 `audio` 与 `config`（进程环回采集），不联网、不需要 API Key。
 
 ---
 
@@ -199,11 +194,11 @@ main()
 - 会话：`state: SessionState`、`session: Option<PipelineSessionHandle>`、`events_rx`、`running_config_signature`、`restart_pending`；
 - VRChat：`chatbox: ChatboxService`（后台 OSC 任务句柄；不参与配置指纹）；
 - 配置：`config: AppConfig`（启动时已校验，始终有效）、`config_reload_error`、`api_key_notice`、设备列表 `input_devices` / `output_devices`；
-- 页签草稿：`drafts: Drafts`（`src/app/drafts.rs`）——每页一个结构化草稿（`settings` / `asr` / `tts` / `local` / `others` / `vad` + `translate_model` / `vrchat_process`），各自带 `from_config`（从配置生成）、`is_dirty`（与配置比较）、`apply_to`（写回配置）。逐字段的 `sync_*` / `*_dirty` 不再散在 `BivoxApp` 上；
+- 页签草稿：`drafts: Drafts`（`src/app/drafts.rs`）——每页一个结构化草稿（`settings` / `asr` / `tts` / `local` / `others` + `translate_model` / `vrchat_process`），各自带 `from_config`（从配置生成）、`is_dirty`（与配置比较）、`apply_to`（写回配置）。逐字段的 `sync_*` / `*_dirty` 不再散在 `BivoxApp` 上；
 - 页签错误：`errors: BTreeMap<Tab, String>`（页内红字，`error_for(tab)` 取用）与 `config_write_error`（不归属任何页签的写回失败，走顶部横幅）；
 - 打字输入：`typed_input`（输入框内容）、`typed_input_error`（行内错误）；提交通过 `PipelineSessionHandle::speak_typed` 走命令通道；
 - 音色编辑的界面选中态：`selected_voice`、`voice_list_scroll_to_end`；底部日志是否展开：`log_expanded`（都只是 UI 状态，不属于配置草稿）；
-- 展示：`timeline`、`log`、`vad_active` / `vad_active_others`、顶栏两条电平的平滑值 `mic_level` / `others_level`（`audio::meter::MeterSmoother`）、其余横幅字段（`startup_error` / `config_reload_error` / `pipeline_warning` / `pipeline_error` / `crash`，绘制在 `gui/banners.rs`）；
+- 展示：`timeline`、`log`、顶栏两条电平的平滑值 `mic_level` / `others_level`（`audio::meter::MeterSmoother`）、其余横幅字段（`startup_error` / `config_reload_error` / `pipeline_warning` / `pipeline_error` / `crash`，绘制在 `gui/banners.rs`）；
 - 生命周期：`closing`。
 
 `[api] key = None` 不算配置无效：GUI 正常打开；点「开始」时跳转设置页并显示 `api_key_notice`。真正非法的配置在启动阶段就弹窗退出，不会进入 `BivoxApp`。
@@ -238,7 +233,7 @@ main()
    写回 `vocabulary_id`；失败只发 `Warning` 并降级为不带热词；
 4. `[self] tts = true` 时按完整名打开输出设备并创建播放引擎（TTS 输出 22050Hz）；
 5. `[self] tts = true` 时启动 TTS 任务；需要翻译时建 `QwenMtClient` + 翻译 worker，得到 `TranslationRuntime`；
-6. 创建本地 ASR 事件稳定通道；若 handle 的麦克风期望状态为开，打开输入设备并启动首条「采集 → 电平 tap → VAD → ASR」线路，失败仍按原行为结束会话；发 `Devices`（未启用的设备留空）；
+6. 创建本地 ASR 事件稳定通道；若 handle 的麦克风期望状态为开，打开输入设备并启动首条「采集 → 电平 tap → ASR」线路，失败仍按原行为结束会话；发 `Devices`（未启用的设备留空）；
 7. spawn 两个线路监督者：
    - 麦克风监督者按 handle 的 `watch` 期望状态反复重建/停止上述线路；
    - 他人监督者按 `watch` 期望状态 spawn/停止 `pipeline::others_line::run`；进程不可达由该线路自己退避重连；
@@ -250,14 +245,14 @@ main()
 
 ### 3.5 停止、失败与关闭
 
-- `PipelineSessionHandle` 持有两条线路的期望状态 `watch`、实时电平 `AtomicU32`、VAD/降级标志，以及一个 GUI → 会话的打字输入无界 `Sender`（D24/D43）：
+- `PipelineSessionHandle` 持有两条线路的期望状态 `watch`、实时电平 `AtomicU32`，以及一个 GUI → 会话的打字输入无界 `Sender`（D24/D43）：
   - `running`：后台任务的“继续运行”标志，初值 `true`；
   - `stop_requested`：区分“用户主动停止”与“服务异常自行退出”；
   - `mic_enabled` / `others_enabled`：顶栏开关的期望状态，监督者按它启停对应线路；
   - `mic_level` / `others_level`：顶栏电平条读取的共享值。
 - 「停止」：GUI 置 `Stopping`，请求 handle 停止，并立即清空当前字幕句；后台调度循环最多 100ms 内退出。已在命令通道里、尚未开始朗读的打字输入句随会话丢弃（字幕历史保留）。
-- 会话收尾顺序：复位 VAD/电平 → 取消两个监督者 → 麦克风监督者 drop 采集（释放麦克风）→ 等 VAD 线程/ASR 任务退出（每条线路 ≤3s）→ 他人监督者等 `others_line` 退出 → 关闭 TTS 输入通道 → 最多等待 TTS/翻译任务 3s → 若非用户主动停止，补发 `Error` → 发 `StateChanged(Idle)`。
-- 收到 `Idle`/`Failed` 后 GUI 清空 `session`、配置指纹、VAD/电平并清当前字幕句；若 `restart_pending` 且未在关窗，则用新配置自动重启（D20）。
+- 会话收尾顺序：复位电平 → 取消两个监督者 → 麦克风监督者 drop 采集（释放麦克风）→ 等 ASR 任务退出（每条线路 ≤3s）→ 他人监督者等 `others_line` 退出 → 关闭 TTS 输入通道 → 最多等待 TTS/翻译任务 3s → 若非用户主动停止，补发 `Error` → 发 `StateChanged(Idle)`。
+- 收到 `Idle`/`Failed` 后 GUI 清空 `session`、配置指纹、电平并清当前字幕句；若 `restart_pending` 且未在关窗，则用新配置自动重启（D20）。
 - 运行中切换顶栏开关：写回配置 → 更新 `running_config_signature`（避免误触发 D20）→ 通知 handle 的 `watch`；监督者只启停该线路并释放对应资源。
 - 关窗：首次收到 close request 时 `CancelClose`、置 `closing`、请求停止会话；下一帧刷新日志并真正 `Close`。这样保证后台任务与音频设备先释放（D13）。
 
@@ -309,7 +304,7 @@ main()
 
 ### 4.4 配置指纹与热更新
 
-`app::config_signature` 手工拼接一组**顺序稳定**的字段：API Key、域名、ASR 模型/热词、我方线路（麦克风开关/语言列表/翻译开关/译文语言/TTS 开关）、对方线路（开关/语言列表/翻译开关/译文语言）、`[vrchat] process`、TTS 模型/音色/方言、缓存路径、设备、VAD 参数、分块阈值、翻译模型/粒度（`show_source` 只影响渲染，不入指纹），以及按配置名排序的自定义音色与样本（含样本 `rate`）。**`[vrchat.osc]` 不入指纹**：由 `ChatboxService` 的 watch 实时读取，改设置不重启（D33）。不能使用 `format!("{config:?}")`（`HashMap` 的 Debug 顺序不稳定）。
+`app::config_signature` 手工拼接一组**顺序稳定**的字段：API Key、域名、ASR 模型/热词、我方线路（麦克风开关/语言列表/翻译开关/译文语言/TTS 开关）、对方线路（开关/语言列表/翻译开关/译文语言）、`[vrchat] process`、TTS 模型/音色/方言、缓存路径、设备、分块阈值、翻译模型/粒度（`show_source` 只影响渲染，不入指纹），以及按配置名排序的自定义音色与样本（含样本 `rate`）。**`[vrchat.osc]` 不入指纹**：由 `ChatboxService` 的 watch 实时读取，改设置不重启（D33）。不能使用 `format!("{config:?}")`（`HashMap` 的 Debug 顺序不稳定）。
 
 写回成功或「重新加载配置」后，`reload_config` 重新读取磁盘并同步界面状态，然后 `maybe_restart_session`：仅当会话处于 `Starting`/`Running` 且指纹变化时，停旧会话、等 `Idle` 后用新配置重启（D20）。重新加载失败时保留当前内存配置并显示 `config_reload_error`；写回会重新校验磁盘文件，非法时拒绝覆盖（D35）。
 
@@ -337,11 +332,11 @@ pipeline::self_line ──(经 session::emit 克隆, unbounded)──▶ Chatbox
 实时页输入框 ──(TypedInput, unbounded)──▶ session 调度循环（biased 优先）
 
 顶栏开关 ──(watch<bool>)──▶ 线路监督者 ──▶ start/stop 麦克风线路 / others_line
-顶栏电平 ◀──(AtomicU32)── asr_line 电平 tap（VAD 之前）
+顶栏电平 ◀──(AtomicU32)── asr_line 电平 tap
 ```
 
 - `PipelineEvent` 字段以 `src/events.rs` 为唯一事实源；事件不携带 egui 类型。
-- `Asr` / `Translation` / `VadActive` 带 `speaker`（`Local` 我方 / `Others` 他人，D39）：两条线路共用同一套事件与时间线，靠来源区分；OSC 与 TTS 只消费 `Local`。
+- `Asr` / `Translation` 带 `speaker`（`Local` 我方 / `Others` 他人，D39）：两条线路共用同一套事件与时间线，靠来源区分；OSC 与 TTS 只消费 `Local`。
 - `OthersStatus`：他人线路的状态跳变（`Connecting` / `Capturing` / `Waiting` + `retry_in`，D40），界面据此显示带倒计时的状态横幅。
 - `LineError`：某条线路无法启动（目前是麦克风设备打开失败，D43）；界面回退顶栏开关并显示黄色告警，不结束会话。
 - 顶栏两条电平不走事件通道：`asr_line` 的电平 tap 写 handle 上的 `AtomicU32`，GUI 每帧读取并平滑；只在运行中请求 ~30fps 重绘。
@@ -371,10 +366,10 @@ pipeline::self_line ──(经 session::emit 克隆, unbounded)──▶ Chatbox
 
 - 建连后发 `run-task`：`task_group=audio`、`task=asr`、`function=recognition`、配置的模型；参数 `format=pcm`、`sample_rate=16000`、`vad_model=near_meeting_16k`、`heartbeat=true`、`language_hints=<完整 [asr] languages>`；配置了预编译热词时再加 `vocabulary_id=<D31 解析出的列表 ID>`。
 - 等待 `task-started`；`task-failed` 视为握手失败并触发重连。
-- 双向流式：一边把（可经 VAD 门控的）PCM 二进制帧发上去，一边读 JSON 事件。
+- 双向流式：一边把 PCM 二进制帧发上去，一边读 JSON 事件。
 - `result-generated` 中取 `payload.output.sentence`：忽略 `heartbeat=true` 与空文本，其余转成 `AsrEvent { text, is_sentence_end, sentence_id }` 送入会话调度。
 - 用户停止/音频通道关闭时发 `finish-task`；服务端提前返回 `task-finished` 视为异常断线并重连。
-- 重连前：丢弃积压音频、向下游发“空文本 + 句终”的重置信号，并置位 VAD 线程的 `vad_reset` 标志（模型 state/起音/尾部在下一块音频前复位）。
+- 重连前：丢弃积压音频、向下游发“空文本 + 句终”的重置信号。
 
 ---
 
@@ -450,7 +445,7 @@ TTS 返回的 22050Hz PCM16 进入 `AudioPlaybackHandle` 的队列；输出设�
 
 ---
 
-## 10. 音频采集、播放与 VAD
+## 10. 音频采集与播放
 
 ### 10.1 采集（`audio/capture.rs`）
 
@@ -464,37 +459,7 @@ TTS 返回的 22050Hz PCM16 进入 `AudioPlaybackHandle` 的队列；输出设�
 - 若 TTS 采样率（22050）与设备采样率不同，`push_pcm16` 时重采样；回调只负责从队列取数、复制到各声道，队列空补 0。
 - `flush()` 在每句结束时补齐重采样器内部余量。
 
-### 10.3 VAD 与发送门控（`audio/silero.rs` / `audio/vad.rs` / `audio/vad_thread.rs`）
-
-目的：只上传语音段，降低 ASR 费用，同时避免服务端任务因长时间没有音频而超时（D34）。
-
-#### Silero VAD（16k / 32ms 帧）
-
-- 模型为官方 `silero_vad_16k_op15.onnx`（MIT，1.23MiB），编译期 `include_bytes!` 内嵌进 exe，运行时由 ONNX Runtime 从内存加载；模型来源/版本/SHA256 见 `assets/silero/README.md`。
-- 每帧恰好 512 采样（32ms）；输入 `input[1,576]`（64 采样 context + 512 新帧）、`state[2,1,128]`、`sr`；输出该帧语音概率与下一帧 state。
-- 采集块名义 100ms（实际 100–107ms）：门控内部按 512 分帧，跨 chunk 保留不足一帧的采样余量（以 1600 为例 3×512 + 64）。
-- 实测（release，单线程）：单帧约 0.13ms；会话启动加载会话约 36ms。单帧推理不在 cpal 实时回调里执行。
-
-#### 发送门控（`SpeechGate`）
-
-- 起音：连续 2 帧概率 ≥ `threshold`（默认值见 `VadConfig::default`，约 64ms 去抖）；
-- 保持：概率 ≥ `threshold - 0.15`（负阈值迟滞）；
-- 结束：低于负阈值持续 `min_silence_ms`（默认值见 `VadConfig::default`）；
-- 语音中：发送当前 chunk；起音瞬间补发 `pre_roll_ms`（内部固定 300ms）历史音频，避免切掉首字（采集块不一定整除毫秒，按**整块向上取整**保留，实际补发可能略多于配置值）；
-- 语音刚结束：继续补 `tail_ms`（默认值见 `VadConfig::default`）静音，帮助服务端 VAD 吐出 `sentence_end`（服务端约需 800ms 静音）；
-- 完全空闲：每 `keepalive_ms`（默认 10s）补一小段静音，避免 run-task 任务约 23s 无音频被服务端失败；
-- 每个 chunk 更新共享 `active_flag`（顶栏电平条的彩色/灰阶判断）。
-- `asr_line` 在 VAD 之前对每个 chunk 做电平 tap（RMS → dBFS → 0..1），写入顶栏共享 `AtomicU32`（D43）；电平 tap 在 tokio 任务里，不阻塞 cpal 回调。
-- `[vad] enabled = false` 时跳过门控，全量上传（字段语义见 `src/config.rs`）。
-
-#### 独立 VAD 线程
-
-- `vad_thread` 用 `std::thread("silero-vad")` 持有检测器与门控：收采集原始 chunk，输出应上传的 chunk 给 ASR 任务；cpal 实时回调只做重采样/攒块，ASR 任务只发 WebSocket。
-- 断线重连：ASR 置位 `vad_reset`，VAD 线程在下一块音频前 `reset_transient()`（模型 state、起音/拖尾、pre-roll、keepalive）。
-- 推理失败：门控降级为全量上传（不再丢音频），会话轮询到 `vad_degraded` 后发一次 `PipelineEvent::Warning`（GUI 告警横幅，指示器灰）；停止后重新开始会话可重试。
-- 收尾：先 drop 采集释放麦克风，再等 VAD 线程退出（≤3s），最后等 ASR/TTS 任务。
-
-### 10.4 进程环回采集（对方语音，D36）
+### 10.3 进程环回采集（对方语音，D36）
 
 `audio/process_loopback.rs` + `audio/process_capture.rs` 提供「采某个进程树渲染出来的音频」的采集原语，音源不是输入设备，而是另一个进程的输出。
 
@@ -582,14 +547,14 @@ TTS 返回的 22050Hz PCM16 进入 `AudioPlaybackHandle` 的队列；输出设�
 
 ## 12. GUI 结构
 
-- 顶栏：麦克风/他人侦听图标开关 + 20 段电平条（VAD 合并配色，D43）、会话状态灯、开始/停止、清除 VRChat 聊天框（需启用 OSC，D44）、版本号；不再显示应用名与副标题。线路关闭时电平条整体隐藏但保留 100×14 位置，避免布局跳动。
+- 顶栏：麦克风/他人侦听图标开关 + 20 段电平条（D43）、会话状态灯、开始/停止、清除 VRChat 聊天框（需启用 OSC，D44）、版本号；不再显示应用名与副标题。线路关闭时电平条整体隐藏但保留 100×14 位置，避免布局跳动。
 - 底部日志面板：可拖拽高度（默认 180，最小 60）、可折叠隐藏（页签区域与日志之间一条占满宽度的细箭头条切换；收起后该条落在窗口底部）；等宽字体、按级别着色，只渲染最近 500 行。
 - 中央页签：
 
 | 页签 | 职责 | 关键行为 |
 |---|---|---|
 | 实时 | 气泡时间线 + 打字输入 | **两条未完成消息永远钉在最上面**，定稿后才沉到历史区；历史区新→旧；**我方气泡靠右、他人气泡靠左**，宽度贴合内容（上限约 72%）；翻译模式下气泡内是「原文小字弱色行 + 主行大字（20pt）」，**原文语言**代码画在气泡外侧（他人气泡右侧 / 我方气泡左侧，翻译模式也标原文语种），`show_source=false` 只渲染主行（D26/D39）；当前句按「已送入 / 尚未送入」分色；所有文本（原文与译文）都可拖动选中并用 Ctrl+C 复制，界面不提供复制按钮（D16）；底部多行输入框（默认 1 行、约 4 行封顶后内部滚动）Shift+Enter 换行、Enter/「朗读」排队朗读打字输入（D24），仅运行中可提交，上限 500 字符 |
-| 音频 | 输入/输出设备 + VAD | 设备下拉保存完整设备名，改动后立即写回并重载（可能触发 D20 热重启）；「刷新设备」「恢复系统默认」；配置值不在设备列表时橙色警告。VAD 参数（启用/阈值/静音/tail/debug）用「保存 VAD 设置」写回，运行中触发 D20 热重启 |
+| 音频 | 输入/输出设备 | 设备下拉保存完整设备名，改动后立即写回并重载（可能触发 D20 热重启）；「刷新设备」「恢复系统默认」；配置值不在设备列表时橙色警告 |
 | 自己 | 我方线路 | `[self]` 的麦克风开关、语言列表、翻译开关与目标语言、合成开关；麦克风开关切换即写回并启停线路（D43），其余字段 Tab 级保存/放弃更改（D38）；运行中保存其余字段触发 D20 热重启 |
 | 他人 | 他人线路 | `[others]` 的侦听开关、语言列表、翻译开关与目标语言；侦听开关切换即写回并启停线路（D43），其余字段 Tab 级保存/放弃更改（D38）；音源在「VRChat」页设置 |
 | 语音识别 | 共用的识别模型 + 预编译热词 | 模型输入框（可恢复默认）；热词多行文本框（一行一个，权重固定 50 超级热词、最多 50 条）；Tab 级保存/放弃更改（一次保存模型/热词，D32/D38）；运行中保存触发 D20 热重启；热词在下一次会话启动时自动同步到百炼（D31） |
@@ -610,7 +575,7 @@ TTS 返回的 22050Hz PCM16 进入 `AudioPlaybackHandle` 的队列；输出设�
 ## 13. 测试与验证
 
 - 测试全部是模块内 `#[cfg(test)]` / `#[tokio::test]`；数量以 `cargo test` 输出为准（`bin` 下的调试工具另有少量单测）。
-- 覆盖重点：配置解析/校验、`config_edit` 写回、音色草稿、字幕 reducer、语言判定、分块（含翻译模式策略与安全尾）、ASR/TTS 协议解析、翻译客户端（协议/重试/错误）、缓存、预编译热词注册与管理 API、VAD、PCM 电平映射与平滑、`Timeline::drop_open`、进程环回配速与进程发现、单实例命名、VRChat 聊天框合成/截断/OSC 编码/1 秒节流等纯逻辑。
+- 覆盖重点：配置解析/校验、`config_edit` 写回、音色草稿、字幕 reducer、语言判定、分块（含翻译模式策略与安全尾）、ASR/TTS 协议解析、翻译客户端（协议/重试/错误）、缓存、预编译热词注册与管理 API、PCM 电平映射与平滑、`Timeline::drop_open`、进程环回配速与进程发现、单实例命名、VRChat 聊天框合成/截断/OSC 编码/1 秒节流等纯逻辑。
 - Mock 方式：WebSocket 测试在测试内起本地 `TcpListener` 手写握手/报文；HTTP 测试使用 `voice/mock_http.rs`；**不访问真实百炼网络**。
 - UI 验证：`EGUI_INSPECTION=1` + egui_mcp 做真实点击与截图；顶栏开关需要额外验证「运行中只启停该线路、不重启会话」「页签 checkbox 同步」「900px 最小宽度」；没有 UI 自动化测试（不使用 egui_kittest，D14）。
 - 静态截图：glow 变体 + `EFRAME_SCREENSHOT_TO`（wgpu 不支持该调试特性）。
@@ -738,7 +703,7 @@ TTS 返回的 22050Hz PCM16 进入 `AudioPlaybackHandle` 的队列；输出设�
 
 ## 18. 他人线路（进程环回 ASR，D36/D40）
 
-`pipeline/others_line` 是会话里的独立 tokio 任务：按 `[vrchat] process` 找到本机进程，用 WASAPI 进程环回采它的音频（`audio/process_capture.rs`），走与麦克风相同的 `asr_line` 接线（VAD → ASR），文本只作为 `Speaker::Others` 事件进时间线。
+`pipeline/others_line` 是会话里的独立 tokio 任务：按 `[vrchat] process` 找到本机进程，用 WASAPI 进程环回采它的音频（`audio/process_capture.rs`），走与麦克风相同的 `asr_line` 接线，文本只作为 `Speaker::Others` 事件进时间线。
 
 ### 18.1 状态机与重连
 
@@ -749,7 +714,7 @@ Connecting ──成功──▶ Capturing
 ```
 
 - `Connecting`：ToolHelp 找 PID → `ProcessCapture::start(pid)` → 等待环回激活（≤10s）。
-- `Capturing`：`asr_line` 在跑，识别事件转发到时间线；本地 VAD 状态发 `VadActive{Others}`。
+- `Capturing`：`asr_line` 在跑，识别事件转发到时间线。
 - `Waiting`：退避 1s → 2s → 4s → 8s → 10s（封顶，无限重试）；每次成功进入 `Capturing` 复位退避。
 - **状态跳变才发事件/日志**：进入 `Waiting` 发 `OthersStatus{retry_in}` + 一条 warn；恢复发状态 + 一条 info；等待期间重试失败不重复记。
 - 用户主动停止导致的采集结束不算失败（不记告警、不发 `Waiting`）。
@@ -766,7 +731,7 @@ Connecting ──成功──▶ Capturing
 ### 18.3 界面
 
 - 顶部黄色**实时状态**横幅：`Waiting` 显示「原因；N 秒后重试」（每 500ms 重绘刷新倒计时），`Connecting` 显示「正在连接…」，`Capturing` 自动消失；不可手动关闭，会话结束时清空。
-- 顶栏他人电平条：`[others] enabled = true` 时占位并按 VAD 状态显示彩色/灰阶；关闭时隐藏但保留空间（D43）。
+- 顶栏他人电平条：`[others] enabled = true` 时占位并按电平显示彩色；关闭时隐藏但保留空间（D43）。
 - 文本只上屏：`Speaker::Others` 事件进 GUI 时间线；OSC 与 TTS 都只消费 `Speaker::Local`。开启 `[others] translate` 后，时间线上一条他人消息是「原文小字行 + 译文大字行」，与自己的双语消息一致。
 
 ### 18.4 验证
@@ -777,3 +742,4 @@ Connecting ──成功──▶ Capturing
 - 组合场景逐项核对：只麦克风 / 只对方（`mic=false` + `tts=false`：无设备、无 TTS 连接、只有他人气泡）/ 双向同时（左右气泡交替、当前句钉顶）/ OSC-only（无 TTS WebSocket，OSC 发送端点存活）/ 只打字上屏（`mic=false` + `tts=false` + 翻译开）/ VRChat 未启动或中途退出（横幅倒计时、重开后恢复、无 ASR 空转）/ 运行中保存「自己」页（按 D20 重启并跳过音色解析与 TTS）。
 - 长时间浸泡（麦克风 + 他人线路 + 翻译同时跑）：除每次启动时的 cpal `Xrun` 告警外无其它 WARN/ERROR，两条线路稳定产出。
   8. 约 7 分钟连续浸泡（麦克风 + 他人线路 + 翻译同时跑）：除每次启动时的 cpal `Xrun` 告警外无其他 WARN/ERROR，两条线路稳定产出。
+

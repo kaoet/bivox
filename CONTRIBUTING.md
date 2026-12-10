@@ -37,10 +37,9 @@
 ## 2. 构建与运行
 
 ```bash
-cargo build --bins        # 构建四个 bin：bivox（GUI）+ admin / vad_debug / loopback_debug（调试 CLI）
+cargo build --bins        # 构建三个 bin：bivox（GUI）+ admin / loopback_debug（调试 CLI）
 cargo run                 # 启动 GUI（默认 wgpu 后端，debug 版保留控制台）
 cargo run --bin admin -- voice list   # 音色与热词列表调试 CLI，见第 9 节
-cargo run --release --bin vad_debug -- --seconds 15   # VAD 调参工具，见第 10 节
 cargo test                # 全部单元测试
 ```
 
@@ -58,7 +57,7 @@ cargo test                # 全部单元测试
 注意：
 
 - `cargo run` 不带 `dev-run.ps1` 时，`target\debug\` 下需要有可用的 `config.toml`；
-- 首次构建会从 pyke CDN 下载 ONNX Runtime 预编译包并**静态链接**进 exe（需要网络；离线构建用 `ORT_LIB_LOCATION` / `ORT_LIB_PATH` 指向已解压的 ORT 包）；`ort` 版本钉死在 `Cargo.toml`；
+- 纯 Rust 构建，不需要额外的 C/C++ 工具链或运行时；
 - 本机的 `config.toml`、`cache.json`、`logs/`、`crash.log`、`dist/`、`target/` 都不提交（`.gitignore` 已覆盖）；
 - release 构建配置在 `Cargo.toml`（`lto = "thin"`、`strip = true`、`codegen-units = 1`），exe 图标由 `build.rs` 写入。
 
@@ -99,8 +98,6 @@ cargo test -- --nocapture
 - GUI 底部日志面板：内存保留最近 5000 行，面板渲染最近 500 行；
 - `logs\bivox-YYYY-MM-DD.log`：按天文件，保留 7 天；
 - `crash.log`：panic 钩子写入（含 backtrace），界面也会显示崩溃横幅；
-- `[vad] debug = true`：每个音频块打印 Silero 概率、阈值与发送决策，用于排障（本地 VAD 不需要按麦克风/房间标定）。
-- VAD 起音迟钝、句首被切：用 `vad_debug` 对比"VAD 输入"与"实际发给 ASR"的两份 WAV，并可用同一段录音重放扫参，见第 10 节。
 
 ### egui_mcp：让 agent/开发者在真实窗口中操作与截图
 
@@ -234,7 +231,7 @@ git commit -m "..."                        # 7. 以上全部通过后才允许�
 
 - 不做旧格式兼容（D41）：配置/缓存文件里不要引入版本号，不要写旧格式兼容代码；文件格式变化时让旧文件解析失败并自动备份重建即可；
 - 不要为“旧配置/旧数据不再兼容”写测试，也不要在文档中描述迁移/兼容说明；
-- 依赖版本遵循 [`docs/decisions.md`](docs/decisions.md) D1/D15（eframe/egui 钉 `=0.37.0`，cpal 0.18，ort 钉 `=2.0.0-rc.15`），不要随意升级 GUI/音频/推理依赖。
+- 依赖版本遵循 [`docs/decisions.md`](docs/decisions.md) D1/D15（eframe/egui 钉 `=0.37.0`，cpal 0.18），不要随意升级 GUI/音频/推理依赖。
 
 ---
 
@@ -296,7 +293,7 @@ git commit -m "..."                        # 7. 以上全部通过后才允许�
 4. 检查产物 `dist\bivox-<version>-win64.zip`：
    - 只包含 `bivox.exe` + `README.md` + `THIRD_PARTY_NOTICES.md` + `LICENSE-MIT` / `LICENSE-APACHE`；
    - 不含 `config.toml`、`cache.json`、日志、`admin` 调试工具；
-   - ONNX Runtime 已静态链接进 exe，**不要**再往 zip 里放 DLL；
+   - 发布包只含 exe 与文档，**不要**再往 zip 里放 DLL 或运行库；
 5. 冒烟检查（人工）：
    - 干净目录解压，首次启动生成配置并正常进入主界面；未填 Key 时点「开始」跳设置页；
    - 填 Key 后实时会话能开始/停止，设备正确打开与释放；
@@ -332,42 +329,7 @@ cargo run --bin admin -- -c <path-to-config.toml> voice list
 
 ---
 
-## 10. VAD 调参工具（`vad_debug`）
-
-`vad_debug` 用于排查“句首丢字 / 起音迟钝”：它把同一路音频同时写成两份 WAV，并给出逐块的门控决策。不随发布包分发，不连 ASR、不需要 API Key。
-
-```bash
-# 录 15 秒（3 秒倒计时），结果在 target\vad-debug\<时间戳>\
-cargo run --release --bin vad_debug -- --seconds 15
-
-# 调参：起音更灵敏 + 加长 pre-roll
-cargo run --release --bin vad_debug -- --threshold 0.35 --pre-roll-ms 600
-
-# 重放同一段录音换参数再跑（不用重复说话）
-cargo run --release --bin vad_debug -- --replay target\vad-debug\<时间戳>\raw.wav --threshold 0.4
-
-cargo run --release --bin vad_debug -- --list-devices
-```
-
-输出：
-
-- `raw.wav`：麦克风原始录音，即 VAD 的输入（采集块原样拼接）；
-- `gated.wav`：经 `SpeechGate` 之后**真实发给 ASR 的字节流**（含起音补发的 pre-roll、句末 tail 与空闲 keepalive 静音）；线上 ASR 客户端就是把这些块原样上传；
-- `report.csv`：每个采集块内 32ms 帧的 Silero 概率、门控状态、发送块数与累计发送时间；
-- `chunks.txt`：每个采集块的采样数，`--replay` 据此复现与原始录音相同的切块边界。
-
-用法要点：
-
-- 参数 `--threshold` / `--min-silence-ms` / `--pre-roll-ms` / `--tail-ms` / `--keepalive-ms` 默认与生产一致；`pre_roll_ms` 与 `keepalive_ms` 目前只在 `GateConfig` 里，`config.toml` 尚未暴露（先用工具验证效果，再决定是否进配置）；
-- 判断方法：先看 `gated.wav` 里句首是否还在——在，说明丢字不是 VAD 切的（问题在 VAD 之后）；不在，再用 `--replay` 扫 `--threshold` / `--pre-roll-ms` 对比；
-- 采集块大小由声卡回调与重采样决定（本机实测 102–107ms，不一定是 100ms）：pre-roll 按**整块向上取整**保留，保证实际补发不短于配置值；tail/keepalive 按整块取整、实际可能略少；
-- `--replay` 只接受 16kHz / 单声道 / PCM16 WAV（本工具产出的 `raw.wav` 即可）；同目录有 `chunks.txt` 时按原始切块边界重放，没有则按固定 100ms；
-- 录音按 `--seconds` 录满自动收尾（数据在内存里缓冲，结束时统一落盘）；直接 Ctrl+C 会丢弃本次录音；
-- 输出目录默认 `target\vad-debug\`（已被 gitignore），`--out` 可指定；不修改生产 VAD 算法与配置 schema。
-
----
-
-## 11. 进程环回采集调试（`loopback_debug`）
+## 10. 进程环回采集调试（`loopback_debug`）
 
 `loopback_debug` 用于确认「对方语音」这条采集链路是否真的抓到了声音：它直接对某个进程树做 WASAPI 进程环回（D36），逐秒打印电平，可选导出 WAV。不随发布包分发，不联网、不需要 API Key。
 
@@ -388,3 +350,5 @@ cargo run --release --bin loopback_debug -- --process chrome.exe --seconds 5
 - 全程 RMS 都在 −60 dBFS 以下，说明目标进程没有出声，或进程名/ PID 选错了；
 - 需要 Windows 10 2004（build 19041）及以上；激活失败、进程退出、音频不连续、下游积压都会中止本次采集并打印错误链；
 - 采集逻辑在 `src/audio/process_loopback.rs`、`src/audio/process_capture.rs`，bin 只做参数解析、电平统计与 WAV 导出。
+
+
