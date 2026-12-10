@@ -42,9 +42,9 @@
 
 **决定**：
 
-- 发布物只有一个 `bivox.exe`；zip 只含 `bivox.exe` + `README.md` + `THIRD_PARTY_NOTICES.md` + `LICENSE-MIT` + `LICENSE-APACHE`。
+- 发布物是 `bivox.exe` 加一个**随包的本地识别模型目录** `models/x-asr/`（4 个文件，约 161 MB）；zip 只含这几项 + `README.md` + `THIRD_PARTY_NOTICES.md` + `LICENSE-MIT` + `LICENSE-APACHE`。
 - **不**打包 `config.toml`、`cache.json`、日志、调试工具。
-- 升级方式：覆盖 exe 与 README，旁边的配置/缓存/日志保持不动。
+- 升级方式：覆盖 exe、README 与 `models/x-asr/`，旁边的配置/缓存/日志保持不动。
 - release 构建不弹控制台（`windows_subsystem = "windows"`），debug 保留控制台便于排错。
 - exe 文件图标由 `build.rs` + `assets/bivox.ico` 嵌入；窗口图标在 `src/app.rs` 程序化生成（不引入图片解码依赖）。
 
@@ -52,7 +52,7 @@
 
 - 无需安装器、无需管理员权限；目录整体拷贝即迁移。
 - 避免把开发机密钥带进发布包。
-- 第三方组件（Rust crate）以源码形式编译进 exe，其许可声明随包分发（`THIRD_PARTY_NOTICES.md`）；本项目自身的双许可文本（`LICENSE-MIT` / `LICENSE-APACHE`）同样随包分发。
+- 第三方组件（Rust crate、sherpa-onnx、ONNX Runtime、X-ASR 模型）随包分发，其许可声明集中在 `THIRD_PARTY_NOTICES.md`；本项目自身的双许可文本（`LICENSE-MIT` / `LICENSE-APACHE`）同样随包分发。
 
 ---
 

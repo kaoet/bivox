@@ -5,6 +5,9 @@
 # config.toml 复制过去，并把这份副本的 [cache] file 指向仓库根的
 # cache.json（相对 target\<profile>\ 向上两级）。
 #
+# 本地识别模型放在 target\<profile>\models\x-asr（目录联接，指向 dist\models\x-asr），
+# 由 scripts\local-model.ps1 准备；target 为空时也能直接运行。
+#
 # 为什么不用符号链接（symlink）：
 #   1. Windows 创建文件 symlink 需要管理员权限或开启「开发者模式」；
 #   2. 更关键的是缓存写入是「临时文件 + rename」的原子写，rename 会把链接本身
@@ -33,6 +36,11 @@ if ($Release) { $cargoArgs += "--release" }
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 $targetDir = Join-Path $root "target\$profileName"
+
+# 本地识别模型：target 为空时也要能直接运行；缓存与发布打包共用（dist\models\x-asr），
+# 这里给 target\<profile>\ 建目录联接，不额外占空间。
+& (Join-Path $PSScriptRoot "local-model.ps1") -Target (Join-Path $targetDir "models\x-asr")
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 # 复制 config.toml，并把副本的 [cache] file 指到仓库根缓存
 $configSource = Join-Path $root "config.toml"

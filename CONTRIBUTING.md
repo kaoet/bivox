@@ -52,7 +52,7 @@ cargo test                # 全部单元测试
 .\scripts\dev-run.ps1 -NoRun  # 只准备 target 目录，不启动 GUI（脚本自检用）
 ```
 
-`dev-run.ps1` 会做两件事：把仓库根 `config.toml` 复制到 `target\<profile>\`（因为程序只读 exe 同目录的配置），并把副本里的 `[cache] file` 指回仓库根 `cache.json`，让 debug/release 共用同一份缓存（音色复刻与 ASR 预编译热词），避免反复上传复刻、重建热词列表。
+`dev-run.ps1` 会做三件事：把仓库根 `config.toml` 复制到 `target\<profile>\`（因为程序只读 exe 同目录的配置）；把副本里的 `[cache] file` 指回仓库根 `cache.json`，让 debug/release 共用同一份缓存（音色复刻与 ASR 预编译热词），避免反复上传复刻、重建热词列表；调用 `scripts\local-model.ps1` 为 `target\<profile>\models\x-asr` 建立指向 `dist\models\x-asr` 的目录联接（target 为空时也能直接运行本地识别）。
 
 注意：
 
@@ -291,11 +291,12 @@ git commit -m "..."                        # 7. 以上全部通过后才允许�
    ```
 
 4. 检查产物 `dist\bivox-<version>-win64.zip`：
-   - 只包含 `bivox.exe` + `README.md` + `THIRD_PARTY_NOTICES.md` + `LICENSE-MIT` / `LICENSE-APACHE`；
+   - 包含 `bivox.exe` + `models\x-asr\`（本地识别模型，4 个文件）+ `README.md` + `THIRD_PARTY_NOTICES.md` + `LICENSE-MIT` / `LICENSE-APACHE`；
    - 不含 `config.toml`、`cache.json`、日志、`admin` 调试工具；
-   - 发布包只含 exe 与文档，**不要**再往 zip 里放 DLL 或运行库；
+   - 发布包只含 exe、模型与文档，**不要**再往 zip 里放 DLL 或运行库；
+   - 模型只下载一次：由 `scripts\local-model.ps1` 统一准备，归档缓存在 `dist\.models-cache\`、解压结果缓存在 `dist\models\x-asr\`，`dev-run.ps1` 与 `package.ps1` 共用同一份缓存；
 5. 冒烟检查（人工）：
-   - 干净目录解压，首次启动生成配置并正常进入主界面；未填 Key 时点「开始」跳设置页；
+   - 干净目录解压，首次启动生成配置并正常进入主界面；默认本地识别，不填 Key 也能开始（关掉翻译与合成）；
    - 填 Key 后实时会话能开始/停止，设备正确打开与释放；
    - 配置保存生效，运行中保存能热重启管线；
    - 自定义音色能注册/复用，缓存跨启动命中；

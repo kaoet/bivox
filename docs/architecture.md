@@ -371,6 +371,15 @@ pipeline::self_line ──(经 session::emit 克隆, unbounded)──▶ Chatbox
 - 用户停止/音频通道关闭时发 `finish-task`；服务端提前返回 `task-finished` 视为异常断线并重连。
 - 重连前：丢弃积压音频、向下游发“空文本 + 句终”的重置信号。
 
+### 6.3 本地识别引擎（`client/local_asr.rs`，`[asr] provider = "local"`）
+
+- 运行时：**sherpa-onnx**（静态链接，内含 ONNX Runtime，无额外 DLL），模型固定为 `models\x-asr\` 下的 X-ASR 480ms punct int8（`tokens.txt` + encoder/decoder/joiner，随发布包分发，Apache-2.0）。
+- 会话启动时用 `spawn_blocking` 加载一次（约 4–5 s），两条线路共享同一个 recognizer；每条线路一个 stream，各自跑在专用阻塞线程上，不占 tokio worker。
+- 输入输出契约与云端一致：收 16 kHz PCM16 块 → `accept_waveform` → 每个块后解码并产出 `AsrEvent`；`text` 是当前句完整文本（会修订），`sentence_id` 按句自增。
+- 句终由 sherpa 端点检测给出：rule1 2.4 s（无内容也切）、rule2 0.8 s（有内容后的尾部静音）、rule3 20 s（单句上限）；句终发最终文本，音频通道关闭时补 0.8 s 静音收口。
+- 本地档**没有 VAD**（音频全量进入模型，可参考 M4 的观察结论）、**不支持热词**、没有断线重连；模型文件缺失时启动直接报错。
+- 只用本地识别、且关闭翻译与合成时，会话启动不要求 API Key（`AppConfig::requires_api_key`）。
+
 ---
 
 ## 7. TTS 客户端

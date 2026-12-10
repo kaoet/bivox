@@ -5,7 +5,7 @@
 
 基于阿里云百炼 **Qwen-Audio** 的实时语音识别（ASR）与语音合成（TTS）桌面客户端，面向实时对话、VRChat 等低延迟场景。
 
-> **下载**：到 [Releases](https://github.com/kaoet/bivox/releases) 取最新的 `bivox-<版本>-win64.zip`（便携，解压即用）。
+> **下载**：到 [Releases](https://github.com/kaoet/bivox/releases) 取最新的 `bivox-<版本>-win64.zip`（便携，解压即用；含本地识别模型，约 190 MB）。
 
 全双工流式流水线：麦克风采集 → 流式 ASR → 按标点/语义分块 → 流式 TTS → 平滑播放，无需等整句说完。
 
@@ -34,6 +34,7 @@
 
 ```text
 bivox.exe
+models\x-asr\          # 本地识别模型（随发布包分发；缺失时「语音识别」页会提示，且只能改用百炼云端）
 config.toml            # 首次启动生成；含 API Key，注意保密
 config.toml.bak        # 每次在 GUI 中写回配置前的备份
 cache.json             # 音色复刻 + ASR 预编译热词缓存（模型/音频指纹 → voice_id；ASR 模型 → vocabulary_id）

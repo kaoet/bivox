@@ -22,7 +22,9 @@ pub const DEFAULT_WORKSPACE_HOST: &str = "dashscope.aliyuncs.com";
 pub const DEFAULT_ASR_MODEL: &str = "qwen-audio-3.1-asr-flash-streaming";
 
 /// 本地识别模型目录（相对程序目录；随发布包分发）。
-pub const LOCAL_ASR_MODEL_DIR: &str = "models/x-asr";
+///
+/// Windows 路径，用反斜杠；`Path::join` 拼到 exe 目录后显示为原生分隔符。
+pub const LOCAL_ASR_MODEL_DIR: &str = "models\\x-asr";
 
 /// 识别语言列表默认值（有序，首个为默认；`[self]` 与 `[others]` 共用这个默认值）。
 pub const DEFAULT_ASR_LANGUAGE: &str = "zh";
@@ -786,7 +788,7 @@ impl AppConfig {
         self.resolve_path(&self.cache.file)
     }
 
-    /// 本地识别模型目录（随发布包分发，默认 `models/x-asr`）。
+    /// 本地识别模型目录（随发布包分发，默认 `models\x-asr`）。
     pub fn local_asr_model_dir(&self) -> PathBuf {
         self.resolve_path(Path::new(LOCAL_ASR_MODEL_DIR))
     }
