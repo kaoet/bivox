@@ -63,18 +63,12 @@ pub(crate) struct AsrRuntime {
     /// 预编译热词列表 ID（D31）；`None` = 本次识别不使用热词。
     vocabulary_id: Option<String>,
     io: AudioStreamState,
-    /// 本地 VAD 线程的重置标志；None 表示未启用门控（全量上传）。
-    vad_reset: Option<Arc<AtomicBool>>,
 }
 
 impl ws::SessionState for AsrRuntime {
     fn before_reconnect(&mut self) {
         // 丢弃断连期间积压的音频，并通知下游 chunker 丢弃半句上下文
         self.io.drain_and_reset();
-        // 音频时间线已断：请 VAD 线程在下一块音频前重置瞬态（模型 state/起音/尾部）。
-        if let Some(flag) = &self.vad_reset {
-            flag.store(true, Ordering::SeqCst);
-        }
     }
 }
 
@@ -84,8 +78,6 @@ impl QwenAsrClient {
     /// 运行 Qwen Audio 3.1 实时双向流式语音识别（直通 ASR -> TTS）。
     ///
     /// 断线重连、退避与握手超时统一由 [`ws::run_with_reconnect`] 处理。
-    ///
-    /// `vad_reset` 为本地 VAD 线程的重置标志（断线重连时置位）；None 表示未启用门控。
     ///
     /// `ws_url` 为百炼业务空间专属域名的 run-task 端点，
     /// 形如 `wss://{WorkspaceId}.cn-beijing.maas.aliyuncs.com/api-ws/v1/inference`。
@@ -98,7 +90,6 @@ impl QwenAsrClient {
         ws_url: String,
         language_hints: Vec<String>,
         vocabulary_id: Option<String>,
-        vad_reset: Option<Arc<AtomicBool>>,
         rx_audio: Receiver<Vec<u8>>,
         tx_events: Sender<AsrEvent>,
         is_running: Arc<AtomicBool>,
@@ -113,7 +104,6 @@ impl QwenAsrClient {
                 rx_audio,
                 tx_events,
             },
-            vad_reset,
         };
         ws::run_with_reconnect::<Self>("Qwen ASR", &is_running, &mut state).await
     }
@@ -194,7 +184,7 @@ impl QwenAsrClient {
             }
 
             tokio::select! {
-                // 持续上传（已由独立 VAD 线程门控的）16kHz PCM16 二进制流
+                // 持续上传 16kHz PCM16 二进制流（识别服务自己跳过静音）
                 maybe_chunk = rx_audio.recv(), if !audio_closed => {
                     match maybe_chunk {
                         Some(pcm_chunk) => {
@@ -437,7 +427,6 @@ mod tests {
             ws_url,
             vec!["zh".to_string()],
             None,
-            None,
             rx_audio,
             tx_events,
             is_running.clone(),
@@ -455,29 +444,6 @@ mod tests {
         is_running.store(false, Ordering::SeqCst);
         client.abort();
         server.abort();
-    }
-
-    /// 断线重连应请求 VAD 线程重置瞬态（否则模型 state/起音拖尾会跨连接串音）。
-    #[test]
-    fn reconnect_requests_vad_reset() {
-        use crate::client::ws::SessionState;
-        let (_tx_audio, rx_audio) = tokio::sync::mpsc::channel::<Vec<u8>>(1);
-        let (tx_events, _rx_events) = tokio::sync::mpsc::channel(1);
-        let reset = Arc::new(AtomicBool::new(false));
-        let mut runtime = AsrRuntime {
-            api_key: "sk-test".to_string(),
-            model: "qwen-audio-3.1-asr-flash-streaming".to_string(),
-            ws_url: "ws://127.0.0.1".to_string(),
-            language_hints: vec!["zh".to_string()],
-            vocabulary_id: None,
-            io: AudioStreamState {
-                rx_audio,
-                tx_events,
-            },
-            vad_reset: Some(reset.clone()),
-        };
-        runtime.before_reconnect();
-        assert!(reset.load(Ordering::SeqCst), "重连应置位 VAD 重置标志");
     }
 
     /// run-task 的 parameters 只带配置了的语言提示与热词（D31）。
@@ -533,7 +499,6 @@ mod tests {
             format!("ws://{addr}/api-ws/v1/inference"),
             vec!["zh".to_string()],
             Some("vocab-bivox-1".to_string()),
-            None,
             rx_audio,
             tx_events,
             is_running.clone(),

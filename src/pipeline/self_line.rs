@@ -1,8 +1,8 @@
 //! 我方线路的调度中枢：ASR 事件 → 句子级语言判定 → 分块 → 翻译 / TTS / 字幕。
 //!
 //! 从 `pipeline::session` 拆出来（D39）：会话负责建连、设备与生命周期，这里负责「一条
-//! 线路里的文本流转」——包括打字输入插队、翻译模式的分块与句终屏障、TTS task 边界、
-//! VAD 状态上报（供顶栏电平条配色）。本模块只发事件，不碰设备与网络连接。
+//! 线路里的文本流转」——包括打字输入插队、翻译模式的分块与句终屏障、TTS task 边界。
+//! 本模块只发事件，不碰设备与网络连接。
 //!
 //! 约束（D24/D26/D28）：
 //! - 打字输入优先：按下回车后不再把当前 ASR 句的剩余 chunk 送 TTS；
@@ -27,7 +27,7 @@ use crate::voice::ActiveVoice;
 
 /// 运行我方调度循环所需的参数（由会话准备好后传入）。
 pub struct Params<'a> {
-    /// 会话控制句柄：取消标志 + 本地 VAD 状态。
+    /// 会话控制句柄：取消标志、电平与顶栏开关。
     pub handle: &'a PipelineSessionHandle,
     /// 已解析的生效音色；`[self] tts = false` 时为 `None`（不解析音色、不建 TTS）。
     pub voice: Option<&'a ActiveVoice>,
@@ -144,33 +144,6 @@ async fn next_incoming(
     }
 }
 
-/// 把 VAD 状态变化推给界面（顶栏电平条配色），降级时只告警一次。
-///
-/// 静音期没有 ASR 事件，所以 Tick 与每条 ASR 事件处理完都要调一次。
-fn report_vad(
-    handle: &PipelineSessionHandle,
-    emit: &mut (dyn FnMut(PipelineEvent) + Send),
-    last_active: &mut bool,
-    degraded_reported: &mut bool,
-) {
-    let vad_active = handle.vad_active();
-    if vad_active != *last_active {
-        *last_active = vad_active;
-        emit(PipelineEvent::VadActive {
-            speaker: Speaker::Local,
-            active: vad_active,
-        });
-    }
-    if handle.vad_degraded() && !*degraded_reported {
-        *degraded_reported = true;
-        log::error!("本地 VAD 推理失败，已降级为全量上传音频");
-        emit(PipelineEvent::Warning {
-            context: "本地 VAD 推理失败".to_string(),
-            detail: "已降级为全量上传音频（会增加 ASR 费用）；停止后重新开始会话可重试".to_string(),
-        });
-    }
-}
-
 /// 把一批源文 chunk 转成翻译任务发给 worker（我方与他人线路共用）。
 ///
 /// 返回 `false` 表示翻译 worker 已退出：本句之后不会再有译文回来，线路应当结束
@@ -235,28 +208,13 @@ struct SelfLineState<'a> {
     discard_asr_sentence: bool,
     /// 句终屏障期间暂存的 ASR 事件（D28）。
     asr_backlog: VecDeque<AsrEvent>,
-    /// 上一次推给界面的 VAD 状态（避免每 100ms 都发事件）。
-    last_vad_active: bool,
-    /// 本地 VAD 降级告警只发一次。
-    vad_degraded_reported: bool,
 }
 
 impl SelfLineState<'_> {
-    /// 把 VAD 状态变化推给界面：静音期没有 ASR 事件，Tick 与每条 ASR 事件后都要调。
-    fn report_vad(&mut self, emit: &mut (dyn FnMut(PipelineEvent) + Send)) {
-        report_vad(
-            self.handle,
-            emit,
-            &mut self.last_vad_active,
-            &mut self.vad_degraded_reported,
-        );
-    }
-
-    fn on_tick(&mut self, emit: &mut (dyn FnMut(PipelineEvent) + Send)) -> Step {
+    fn on_tick(&mut self, _emit: &mut (dyn FnMut(PipelineEvent) + Send)) -> Step {
         if self.handle.is_cancelled() {
             return Step::Stop;
         }
-        self.report_vad(emit);
         Step::Continue
     }
 
@@ -656,8 +614,6 @@ pub async fn run(params: Params<'_>, emit: &mut (dyn FnMut(PipelineEvent) + Send
         asr_sentence_open: false,
         discard_asr_sentence: false,
         asr_backlog: VecDeque::new(),
-        last_vad_active: false,
-        vad_degraded_reported: false,
     };
     let mut typed_rx_open = true;
 

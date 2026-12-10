@@ -1,13 +1,13 @@
 //! 顶部工具栏：麦克风/他人侦听快捷开关与电平条、会话状态、开始/停止、清除聊天框（D43/D44）。
 //!
 //! 顺序固定为「音量开关和音量条 → 流水线状态 → 开始/停止 → 清除 VRChat 聊天框」；
-//! 版本号仍靠右。VAD 指示已合并进电平条配色，不再单独占一段文字。
+//! 版本号仍靠右。
 
 use eframe::egui;
 
 use crate::app::BivoxApp;
 use crate::events::SessionState;
-use crate::gui::meter::{self, AudioIcon, MeterSpec, VadVisual};
+use crate::gui::meter::{self, AudioIcon, MeterSpec};
 use crate::gui::theme;
 
 /// 状态灯颜色。
@@ -17,22 +17,6 @@ fn state_color(state: SessionState) -> egui::Color32 {
         SessionState::Starting | SessionState::Stopping => theme::AMBER,
         SessionState::Running => theme::GREEN,
         SessionState::Failed => theme::RED,
-    }
-}
-
-/// 由「线路开关 + VAD 配置/瞬时状态」推导电平条配色。
-fn vad_visual(on: bool, vad_enabled: bool, degraded: bool, active: bool) -> VadVisual {
-    if !on {
-        // 线路关闭时电平条不绘制，这里的值只用于 tooltip 的占位。
-        VadVisual::Idle
-    } else if !vad_enabled {
-        VadVisual::Disabled
-    } else if degraded {
-        VadVisual::Degraded
-    } else if active {
-        VadVisual::Active
-    } else {
-        VadVisual::Idle
     }
 }
 
@@ -47,33 +31,17 @@ pub fn show(app: &mut BivoxApp, ui: &mut egui::Ui) {
 
     let state = app.state;
     let session_running = app.session.is_some();
-    let vad_enabled = app.config.vad.enabled;
     let osc_enabled = app.config.vrchat.osc.enabled;
-    let mic_degraded = app
-        .session
-        .as_ref()
-        .is_some_and(|session| session.vad_degraded());
-    let others_degraded = app
-        .session
-        .as_ref()
-        .is_some_and(|session| session.vad_degraded_others());
     let mic_on = app.config.local.mic;
     let others_on = app.config.others.enabled;
     let mic_spec = MeterSpec {
         on: mic_on,
         level: app.mic_level,
-        vad: vad_visual(mic_on, vad_enabled, mic_degraded, app.vad_active),
         session_running,
     };
     let others_spec = MeterSpec {
         on: others_on,
         level: app.others_level,
-        vad: vad_visual(
-            others_on,
-            vad_enabled,
-            others_degraded,
-            app.vad_active_others,
-        ),
         session_running,
     };
     let can_start = matches!(state, SessionState::Idle | SessionState::Failed);

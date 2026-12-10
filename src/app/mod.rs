@@ -145,10 +145,6 @@ pub struct BivoxApp {
     pub pipeline_warning: Option<String>,
     /// 实时管线报错（顶部横幅显示，可手动清除）。
     pub pipeline_error: Option<String>,
-    /// 本地 VAD 当前是否处于语音段（顶栏电平条配色用）。
-    pub vad_active: bool,
-    /// 他人线路的 VAD 指示（由对方线路上报；对方线路未启用时保持 false）。
-    pub vad_active_others: bool,
     /// 顶栏麦克风电平（平滑后，0..1）。
     pub mic_level: f32,
     /// 顶栏他人线路电平（平滑后，0..1）。
@@ -209,8 +205,6 @@ impl BivoxApp {
             voice_list_scroll_to_end: false,
             pipeline_warning: None,
             pipeline_error: None,
-            vad_active: false,
-            vad_active_others: false,
             mic_level: 0.0,
             others_level: 0.0,
             mic_meter: MeterSmoother::default(),
@@ -707,7 +701,6 @@ impl BivoxApp {
                 }
                 self.refresh_running_signature();
                 if !enabled {
-                    self.vad_active = false;
                     self.timeline.drop_open(Speaker::Local);
                 }
                 self.config_write_error = None;
@@ -742,7 +735,6 @@ impl BivoxApp {
                 }
                 self.refresh_running_signature();
                 if !enabled {
-                    self.vad_active_others = false;
                     self.others_status = None;
                     self.others_retry_deadline = None;
                     self.timeline.drop_open(Speaker::Others);
@@ -775,7 +767,6 @@ impl BivoxApp {
         if let Some(session) = &self.session {
             session.set_mic_enabled(false);
         }
-        self.vad_active = false;
         self.timeline.drop_open(Speaker::Local);
         self.refresh_running_signature();
         match self.write_config(|config| {
@@ -880,7 +871,6 @@ impl BivoxApp {
         self.pipeline_error = None;
         self.pipeline_warning = None;
         self.typed_input_error = None;
-        self.vad_active = false;
         // 本次会话两条线路各自的翻译模式决定时间线如何解释 Asr/Translation 事件（D26/D39）。
         self.apply_translation_modes();
         // 只清当前未完成的消息；历史保留（用户要求停止管线后不清空历史）
@@ -1022,8 +1012,6 @@ impl BivoxApp {
                 if matches!(state, SessionState::Idle | SessionState::Failed) {
                     self.session = None;
                     self.running_config_signature = None;
-                    self.vad_active = false;
-                    self.vad_active_others = false;
                     self.mic_level = 0.0;
                     self.others_level = 0.0;
                     self.mic_meter.reset();
@@ -1088,10 +1076,6 @@ impl BivoxApp {
                     Instant::now(),
                 );
             }
-            PipelineEvent::VadActive { speaker, active } => match speaker {
-                Speaker::Local => self.vad_active = active,
-                Speaker::Others => self.vad_active_others = active,
-            },
             PipelineEvent::OthersStatus(status) => {
                 // 他人线路状态是实时状态（带倒计时），不是一次性告警：恢复后自动消失。
                 self.others_retry_deadline = status.retry_in.map(|retry| Instant::now() + retry);

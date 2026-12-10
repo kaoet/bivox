@@ -27,7 +27,7 @@ use crate::audio::playback::AudioPlaybackEngine;
 use crate::client::AsrEvent;
 use crate::client::qwen_mt::QwenMtClient;
 use crate::client::qwen_tts::{QwenTtsClient, QwenTtsConfig, TtsChunkRequest};
-use crate::config::{AppConfig, VadConfig};
+use crate::config::AppConfig;
 use crate::events::{PipelineEvent, SessionState, Speaker};
 use crate::language::canonical_language;
 use crate::pipeline::asr_line::{self, AsrLine, AsrLineParams};
@@ -37,7 +37,7 @@ use crate::voice::ActiveVoice;
 
 /// 取消检查间隔：ASR 事件本身是事件驱动的，短轮询兼顾停止响应速度与开销。
 pub(crate) const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(100);
-/// 单条线路（ASR/VAD）停止时等待后台任务收尾的上限。
+/// 单条线路（ASR + 电平 tap）停止时等待后台任务收尾的上限。
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
 /// 会话停止时等待两个线路监督者退出的上限（其中可能包含两次 3s 级别收尾）。
 const SUPERVISOR_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(6);
@@ -59,14 +59,6 @@ pub struct PipelineSessionHandle {
     running: Arc<AtomicBool>,
     /// 是否为用户主动停止（用于区分"用户停止"与"服务异常自行退出"）。
     stop_requested: Arc<AtomicBool>,
-    /// 本地 VAD 当前是否处于语音段（由 `SpeechGate` 更新，GUI 只读）。
-    vad_active: Arc<AtomicBool>,
-    /// 本地 VAD 是否已因推理失败降级为全量上传（GUI 告警用）。
-    vad_degraded: Arc<AtomicBool>,
-    /// 他人线路的 VAD 是否已降级（只用于顶栏电平条配色）。
-    vad_degraded_others: Arc<AtomicBool>,
-    /// 请求 VAD 线程在下一块音频前重置瞬态（断线重连时由 ASR 置位）。
-    vad_reset: Arc<AtomicBool>,
     /// 打字输入命令通道（GUI 提交，会话调度循环消费）。
     typed_tx: UnboundedSender<TypedInput>,
     /// 顶栏麦克风开关的期望状态（监督者 watch）。
@@ -97,10 +89,6 @@ impl PipelineSessionHandle {
         Self {
             running: Arc::new(AtomicBool::new(true)),
             stop_requested: Arc::new(AtomicBool::new(false)),
-            vad_active: Arc::new(AtomicBool::new(false)),
-            vad_degraded: Arc::new(AtomicBool::new(false)),
-            vad_degraded_others: Arc::new(AtomicBool::new(false)),
-            vad_reset: Arc::new(AtomicBool::new(false)),
             typed_tx,
             mic_enabled_tx,
             others_enabled_tx,
@@ -114,21 +102,6 @@ impl PipelineSessionHandle {
     /// 提交一句打字输入排队朗读；会话已结束时返回 `false`（界面据此提示）。
     pub fn speak_typed(&self, text: String) -> bool {
         self.typed_tx.send(TypedInput { text }).is_ok()
-    }
-
-    /// 当前本地 VAD 是否处于语音段。
-    pub fn vad_active(&self) -> bool {
-        self.vad_active.load(Ordering::Relaxed)
-    }
-
-    /// 本地 VAD 是否已降级为全量上传。
-    pub fn vad_degraded(&self) -> bool {
-        self.vad_degraded.load(Ordering::Relaxed)
-    }
-
-    /// 他人线路的 VAD 是否已降级为全量上传。
-    pub fn vad_degraded_others(&self) -> bool {
-        self.vad_degraded_others.load(Ordering::Relaxed)
     }
 
     /// 麦克风实时电平（0..1）。
@@ -163,22 +136,6 @@ impl PipelineSessionHandle {
         self.others_enabled_tx.subscribe()
     }
 
-    fn vad_active_handle(&self) -> Arc<AtomicBool> {
-        self.vad_active.clone()
-    }
-
-    fn vad_degraded_handle(&self) -> Arc<AtomicBool> {
-        self.vad_degraded.clone()
-    }
-
-    fn vad_degraded_others_handle(&self) -> Arc<AtomicBool> {
-        self.vad_degraded_others.clone()
-    }
-
-    fn vad_reset_handle(&self) -> Arc<AtomicBool> {
-        self.vad_reset.clone()
-    }
-
     fn mic_level_handle(&self) -> Arc<AtomicU32> {
         self.mic_level.clone()
     }
@@ -187,12 +144,8 @@ impl PipelineSessionHandle {
         self.others_level.clone()
     }
 
-    /// 会话停止/失败后把 VAD 指示、降级标志与电平复位。
-    pub fn reset_vad(&self) {
-        self.vad_active.store(false, Ordering::Relaxed);
-        self.vad_degraded.store(false, Ordering::Relaxed);
-        self.vad_degraded_others.store(false, Ordering::Relaxed);
-        self.vad_reset.store(false, Ordering::Relaxed);
+    /// 会话停止/失败后把两条电平复位。
+    pub fn reset_levels(&self) {
         self.mic_level.store(0.0_f32.to_bits(), Ordering::Relaxed);
         self.others_level
             .store(0.0_f32.to_bits(), Ordering::Relaxed);
@@ -226,7 +179,6 @@ struct MicParams {
     ws_url: String,
     languages: Vec<String>,
     vocabulary_id: Option<String>,
-    vad: VadConfig,
     input_device: Option<String>,
     events: UnboundedSender<PipelineEvent>,
     repaint: eframe::egui::Context,
@@ -245,7 +197,7 @@ struct MicLine {
 }
 
 impl MicLine {
-    /// 停止这条线路：先释放采集，再收尾 VAD/ASR 与事件转发。
+    /// 停止这条线路：先释放采集，再收尾 ASR 与事件转发。
     async fn stop(self) {
         self.line_running.store(false, Ordering::SeqCst);
         self.line_stopped.store(true, Ordering::SeqCst);
@@ -258,7 +210,7 @@ impl MicLine {
     }
 }
 
-/// 打开麦克风并启动「采集 → 电平 tap → VAD → ASR」整条线路。
+/// 打开麦克风并启动「采集 → 电平 tap → ASR」整条线路。
 fn start_mic_line(params: &MicParams, handle: &PipelineSessionHandle) -> Result<MicLine> {
     let device = AudioDeviceManager::new().get_input_device(params.input_device.as_deref())?;
     let input_name = crate::audio::device::device_name(&device);
@@ -268,9 +220,6 @@ fn start_mic_line(params: &MicParams, handle: &PipelineSessionHandle) -> Result<
 
     let line_running = Arc::new(AtomicBool::new(true));
     let line_stopped = Arc::new(AtomicBool::new(false));
-    handle.vad_active.store(false, Ordering::Relaxed);
-    handle.vad_degraded.store(false, Ordering::Relaxed);
-    handle.vad_reset.store(false, Ordering::Relaxed);
     handle.mic_level.store(0.0_f32.to_bits(), Ordering::Relaxed);
 
     let mut asr = asr_line::spawn(AsrLineParams {
@@ -279,12 +228,8 @@ fn start_mic_line(params: &MicParams, handle: &PipelineSessionHandle) -> Result<
         ws_url: &params.ws_url,
         language_hints: params.languages.clone(),
         vocabulary_id: params.vocabulary_id.clone(),
-        vad: &params.vad,
         audio_rx: rx_mic,
         level: handle.mic_level_handle(),
-        vad_active: handle.vad_active_handle(),
-        vad_reset: handle.vad_reset_handle(),
-        vad_degraded: handle.vad_degraded_handle(),
         running: line_running.clone(),
         user_stopped: line_stopped.clone(),
         events: params.events.clone(),
@@ -337,9 +282,6 @@ impl MicSupervisor {
             if asr_exited {
                 let line = self.line.take().expect("line 已判断为 Some");
                 line.stop().await;
-                self.handle.vad_active.store(false, Ordering::Relaxed);
-                self.handle.vad_degraded.store(false, Ordering::Relaxed);
-                self.handle.vad_reset.store(false, Ordering::Relaxed);
                 self.handle
                     .mic_level
                     .store(0.0_f32.to_bits(), Ordering::Relaxed);
@@ -373,7 +315,6 @@ impl MicSupervisor {
                         // 先让期望状态回到关，避免每 100ms 重试一次；GUI 会收到
                         // LineError 后把配置与页签 checkbox 一起回退。
                         self.handle.set_mic_enabled(false);
-                        self.handle.vad_active.store(false, Ordering::Relaxed);
                         self.handle
                             .mic_level
                             .store(0.0_f32.to_bits(), Ordering::Relaxed);
@@ -387,9 +328,6 @@ impl MicSupervisor {
                 (false, true) => {
                     let line = self.line.take().expect("line 已判断为 Some");
                     line.stop().await;
-                    self.handle.vad_active.store(false, Ordering::Relaxed);
-                    self.handle.vad_degraded.store(false, Ordering::Relaxed);
-                    self.handle.vad_reset.store(false, Ordering::Relaxed);
                     self.handle
                         .mic_level
                         .store(0.0_f32.to_bits(), Ordering::Relaxed);
@@ -416,9 +354,6 @@ impl MicSupervisor {
         if let Some(line) = self.line.take() {
             line.stop().await;
         }
-        self.handle.vad_active.store(false, Ordering::Relaxed);
-        self.handle.vad_degraded.store(false, Ordering::Relaxed);
-        self.handle.vad_reset.store(false, Ordering::Relaxed);
         self.handle
             .mic_level
             .store(0.0_f32.to_bits(), Ordering::Relaxed);
@@ -457,9 +392,6 @@ impl OthersSupervisor {
                 self.handle
                     .others_level
                     .store(0.0_f32.to_bits(), Ordering::Relaxed);
-                self.handle
-                    .vad_degraded_others
-                    .store(false, Ordering::Relaxed);
                 let mut params = self.params.clone();
                 let line_running = Arc::new(AtomicBool::new(true));
                 params.running = line_running.clone();
@@ -495,9 +427,6 @@ impl OthersSupervisor {
         self.handle
             .others_level
             .store(0.0_f32.to_bits(), Ordering::Relaxed);
-        self.handle
-            .vad_degraded_others
-            .store(false, Ordering::Relaxed);
     }
 }
 
@@ -580,7 +509,6 @@ pub async fn run(
         ws_url: inference_ws_url.clone(),
         languages: config.local.languages.clone(),
         vocabulary_id: hotwords.vocabulary_id.clone(),
-        vad: config.vad.clone(),
         input_device: config.audio.input_device.clone(),
         events: events.clone(),
         repaint: repaint.clone(),
@@ -662,7 +590,6 @@ pub async fn run(
         model: config.asr.model.clone(),
         ws_url: inference_ws_url,
         vocabulary_id: hotwords.vocabulary_id.clone(),
-        vad: config.vad.clone(),
         chunk_words: config.chunking.words,
         process: config.vrchat.process.clone(),
         languages: config.others.languages.clone(),
@@ -677,7 +604,6 @@ pub async fn run(
             }),
         running: Arc::new(AtomicBool::new(false)),
         level: handle.others_level_handle(),
-        vad_degraded: handle.vad_degraded_others_handle(),
         events: events.clone(),
         repaint: repaint.clone(),
     };
@@ -757,7 +683,7 @@ pub async fn run(
 
     // 收尾（D13/D43）：先取消会话，再等两个线路监督者按顺序释放设备/线程。
     handle.abort_background();
-    handle.reset_vad();
+    handle.reset_levels();
     let (mic_shutdown, others_shutdown) = tokio::join!(
         tokio::time::timeout(SUPERVISOR_SHUTDOWN_TIMEOUT, mic_supervisor),
         tokio::time::timeout(SUPERVISOR_SHUTDOWN_TIMEOUT, others_supervisor),

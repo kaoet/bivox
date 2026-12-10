@@ -1,4 +1,4 @@
-//! 他人线路：进程环回采集 → 本地 VAD → ASR →（可选翻译）→ 只上屏（D36/D39/D40）。
+//! 他人线路：进程环回采集 → ASR →（可选翻译）→ 只上屏（D36/D39/D40）。
 //!
 //! 与 [`crate::pipeline::self_line`] 不同，这条线路没有 TTS、不写 OSC，也没有打字输入；
 //! 它要处理的是「目标进程随时可能不在」：找不到进程、进程退出、采集断流都退回
@@ -23,7 +23,7 @@ use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use crate::audio::process_capture::{self, ProcessCapture};
 use crate::client::AsrEvent;
 use crate::client::qwen_mt::QwenMtClient;
-use crate::config::{TranslateGranularity, VadConfig};
+use crate::config::TranslateGranularity;
 use crate::events::{OthersLineState, OthersStatus, PipelineEvent, Speaker};
 use crate::language::LanguageTracker;
 use crate::pipeline::asr_line::{self, AsrLineParams};
@@ -61,15 +61,14 @@ pub struct OthersTranslate {
 
 /// 启动他人线路所需的参数（由会话准备好后传入）。
 ///
-/// 监督者每次启用时 clone 一份，只替换 `running`；其余共享量（电平、降级标志）
-/// 保持在 handle 上，线路重建不会丢。
+/// 监督者每次启用时 clone 一份，只替换 `running`；其余共享量（电平）保持在 handle 上，
+/// 线路重建不会丢。
 #[derive(Clone)]
 pub struct Params {
     pub api_key: String,
     pub model: String,
     pub ws_url: String,
     pub vocabulary_id: Option<String>,
-    pub vad: VadConfig,
     /// 分块词数阈值（`[chunking] words`，翻译分块用）。
     pub chunk_words: usize,
     /// 要采集的进程（exe 文件名，含子进程）。
@@ -82,8 +81,6 @@ pub struct Params {
     pub running: Arc<AtomicBool>,
     /// 顶栏电平条共享值（f32 bits，由 asr_line 的电平 tap 写入）。
     pub level: Arc<AtomicU32>,
-    /// 本线路 VAD 降级标志（只用于顶栏电平条配色）。
-    pub vad_degraded: Arc<AtomicBool>,
     pub events: UnboundedSender<PipelineEvent>,
     pub repaint: egui::Context,
 }
@@ -94,11 +91,9 @@ struct LineConfig {
     model: String,
     ws_url: String,
     vocabulary_id: Option<String>,
-    vad: VadConfig,
     languages: Vec<String>,
     repaint: egui::Context,
     level: Arc<AtomicU32>,
-    vad_degraded: Arc<AtomicBool>,
 }
 
 /// 会话事件发送器：发事件并请求重绘，避免每处都重复写两行。
@@ -138,8 +133,6 @@ struct ActiveLine {
     line_running: Arc<AtomicBool>,
     /// ASR 任务的错误出口（只本线路可见，不让它升级为会话级错误）。
     line_errors: mpsc::UnboundedReceiver<PipelineEvent>,
-    vad_active: Arc<AtomicBool>,
-    vad_degraded: Arc<AtomicBool>,
 }
 
 /// 翻译模式下每条采集会话的句子状态。
@@ -155,14 +148,12 @@ pub async fn run(params: Params) {
         model,
         ws_url,
         vocabulary_id,
-        vad,
         chunk_words,
         process,
         languages,
         translate,
         running,
         level,
-        vad_degraded,
         events,
         repaint,
     } = params;
@@ -172,11 +163,9 @@ pub async fn run(params: Params) {
         model,
         ws_url,
         vocabulary_id,
-        vad,
         languages: languages.clone(),
         repaint: emit.repaint.clone(),
         level,
-        vad_degraded,
     };
 
     // 翻译 worker：整个运行期共用一份，重连不重建。
@@ -299,10 +288,6 @@ async fn start(pid: u32, config: &LineConfig) -> Result<ActiveLine> {
         .take_chunks()
         .ok_or_else(|| anyhow!("采集句柄缺少音频块接收端"))?;
 
-    let vad_active = Arc::new(AtomicBool::new(false));
-    let vad_reset = Arc::new(AtomicBool::new(false));
-    let vad_degraded = config.vad_degraded.clone();
-    vad_degraded.store(false, Ordering::Relaxed);
     let line_running = Arc::new(AtomicBool::new(true));
     // ASR 的致命错误只触发本线路重连，不升级为会话级错误（D40）。
     let (line_tx, line_errors) = mpsc::unbounded_channel();
@@ -313,12 +298,8 @@ async fn start(pid: u32, config: &LineConfig) -> Result<ActiveLine> {
         ws_url: &config.ws_url,
         language_hints: config.languages.clone(),
         vocabulary_id: config.vocabulary_id.clone(),
-        vad: &config.vad,
         audio_rx: chunks,
         level: config.level.clone(),
-        vad_active: vad_active.clone(),
-        vad_reset,
-        vad_degraded: vad_degraded.clone(),
         running: line_running.clone(),
         // 本线路不区分「用户主动停止」：任何错误都只用于触发重连。
         user_stopped: Arc::new(AtomicBool::new(false)),
@@ -331,8 +312,6 @@ async fn start(pid: u32, config: &LineConfig) -> Result<ActiveLine> {
         asr,
         line_running,
         line_errors,
-        vad_active,
-        vad_degraded,
     })
 }
 
@@ -373,8 +352,6 @@ async fn drive(
         _ => None,
     };
     let mut backlog: std::collections::VecDeque<AsrEvent> = std::collections::VecDeque::new();
-    let mut last_vad_active = false;
-    let mut degraded_reported = false;
 
     loop {
         // 句终屏障解除后，先按序处理缓存的 ASR 事件。
@@ -395,23 +372,6 @@ async fn drive(
             _ = tokio::time::sleep(POLL_INTERVAL) => {
                 if !session_running.load(Ordering::SeqCst) {
                     break;
-                }
-                let vad_active = active.vad_active.load(Ordering::Relaxed);
-                if vad_active != last_vad_active {
-                    last_vad_active = vad_active;
-                    emit.send(PipelineEvent::VadActive {
-                        speaker: Speaker::Others,
-                        active: vad_active,
-                    });
-                }
-                if active.vad_degraded.load(Ordering::Relaxed) && !degraded_reported {
-                    degraded_reported = true;
-                    log::warn!("他人语音：本地 VAD 推理失败，已降级为全量上传");
-                    emit.send(PipelineEvent::Warning {
-                        context: "他人线路的本地 VAD 推理失败".to_string(),
-                        detail: "已降级为全量上传音频（会增加 ASR 费用）；重新开始会话可重试"
-                            .to_string(),
-                    });
                 }
             }
             result = &mut done => {
@@ -476,22 +436,16 @@ async fn drive(
     }
 
     // 收尾（D13/D43）：先让 ASR 停（它自己会发 finish-task），再停采集，
-    // 最后等 VAD/ASR/电平 tap 全部退出。
+    // 最后等 ASR/电平 tap 全部退出。
     let ActiveLine {
         capture,
         asr,
         line_running,
         line_errors: _,
-        vad_active: _,
-        vad_degraded: _,
     } = active;
     line_running.store(false, Ordering::SeqCst);
     capture.request_stop();
     drop(capture);
-    emit.send(PipelineEvent::VadActive {
-        speaker: Speaker::Others,
-        active: false,
-    });
     asr.shutdown(ASR_SHUTDOWN_TIMEOUT).await;
 }
 

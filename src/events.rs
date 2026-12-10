@@ -140,11 +140,6 @@ pub enum PipelineEvent {
         text: String,
         language: String,
     },
-    /// 本地 VAD 是否处于语音段（顶栏指示器用）；两条线路各一个。
-    VadActive {
-        speaker: Speaker,
-        active: bool,
-    },
     /// 他人线路的状态跳变（`Connecting` / `Capturing` / `Waiting`，D40）。
     ///
     /// 只在跳变时发：`Waiting` 带 `retry_in`，界面据此显示倒计时；`Capturing` 表示恢复。

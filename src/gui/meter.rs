@@ -1,16 +1,11 @@
 //! 顶栏音频控件：图标开关 + 分段电平条（D43）。
 //!
-//! VAD 指示与电平条合并，不再单独占一段文字：
-//!
 //! | 线路 | 显示 |
 //! |---|---|
 //! | 关闭 | 保留 100×14 空位，不画任何段 |
-//! | 开启 + VAD 功能关闭 | 彩色段（全量上传） |
-//! | 开启 + VAD 开启 + 无语音 | 灰阶段（按主题取黑/白亮段） |
-//! | 开启 + VAD 开启 + 有语音 | 彩色段 |
-//! | 开启 + VAD 推理降级 | 彩色段（等同全量上传） |
+//! | 开启 | 按当前电平点亮彩色段 |
 //!
-//! 颜色只是主提示；tooltip 同时给出「VAD 关闭 / 未检测到语音 / 检测到语音」和 dBFS。
+//! 颜色只是电平提示；tooltip 同时给出 dBFS 与会话状态。
 
 use eframe::egui;
 
@@ -24,40 +19,11 @@ const BAR_HEIGHT: f32 = 14.0;
 const SEG_WIDTH: f32 = 3.4;
 const SEG_GAP: f32 = 1.6;
 
-/// 一条线路的 VAD 视觉状态。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum VadVisual {
-    /// VAD 功能关闭：全量上传，彩色。
-    Disabled,
-    /// VAD 开启但当前没有语音：灰阶。
-    Idle,
-    /// VAD 开启且检测到语音：彩色。
-    Active,
-    /// VAD 推理失败已降级：全量上传，彩色。
-    Degraded,
-}
-
-impl VadVisual {
-    fn colored(self) -> bool {
-        !matches!(self, Self::Idle)
-    }
-
-    fn label(self) -> &'static str {
-        match self {
-            Self::Disabled => "VAD 功能关闭（全量上传）",
-            Self::Idle => "VAD 开启 · 未检测到语音",
-            Self::Active => "VAD 开启 · 检测到语音",
-            Self::Degraded => "VAD 推理失败，已降级为全量上传",
-        }
-    }
-}
-
 /// 一条线路的完整显示参数。
 #[derive(Debug, Clone, Copy)]
 pub struct MeterSpec {
     pub on: bool,
     pub level: f32,
-    pub vad: VadVisual,
     /// 会话是否在运行；只影响 tooltip 文案。
     pub session_running: bool,
 }
@@ -209,7 +175,6 @@ fn segment_bar(ui: &mut egui::Ui, spec: MeterSpec, name: &str) -> egui::Response
         } else {
             egui::Color32::from_rgb(0xc2, 0xc7, 0xcf)
         };
-        let mono_on = visuals.text_color();
         let lit_count = (spec.level.clamp(0.0, 1.0) * BAR_SEGMENTS as f32).round() as usize;
         let total = BAR_SEGMENTS as f32 * SEG_WIDTH + (BAR_SEGMENTS - 1) as f32 * SEG_GAP;
         let x0 = rect.center().x - total / 2.0;
@@ -220,13 +185,7 @@ fn segment_bar(ui: &mut egui::Ui, spec: MeterSpec, name: &str) -> egui::Response
             let seg =
                 egui::Rect::from_min_size(egui::pos2(x, y0), egui::vec2(SEG_WIDTH, BAR_HEIGHT));
             let lit = i < lit_count;
-            let color = if !lit {
-                unlit
-            } else if spec.vad.colored() {
-                segment_color(i)
-            } else {
-                mono_on
-            };
+            let color = if !lit { unlit } else { segment_color(i) };
             painter.rect_filled(seg, egui::CornerRadius::same(1), color);
         }
     }
@@ -248,7 +207,7 @@ fn meter_hint(spec: MeterSpec, name: &str) -> String {
     let db = percent_to_dbfs(spec.level)
         .map(|db| format!("{db:.1} dBFS"))
         .unwrap_or_else(|| "无输入".to_string());
-    format!("{name}：{prefix}{} · {db}", spec.vad.label())
+    format!("{name}：{prefix}{db}")
 }
 
 /// 画一组「图标开关 + 电平条」，返回图标是否被点击。
