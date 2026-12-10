@@ -1,9 +1,7 @@
-//! 音频页：音频输入/输出设备与本地 VAD 参数。
+//! 音频页：音频输入/输出设备。
 //!
 //! 设备规则（D12）：只保存**完整设备名**，启动时按名称精确匹配；设备改名或被拔掉时
 //! 明确报错让用户重选，不做模糊匹配、也不静默回退到默认设备。
-//!
-//! VAD 参数保存后按 D20 热重启实时管线。
 
 use eframe::egui;
 
@@ -72,64 +70,5 @@ pub fn show(app: &mut BivoxApp, ui: &mut egui::Ui) {
 
     if input != configured_input || output != configured_output {
         app.update_audio_devices(input, output);
-    }
-
-    ui.add_space(10.0);
-    show_vad_settings(app, ui);
-}
-
-/// 本地 Silero VAD 发送门控参数。
-fn show_vad_settings(app: &mut BivoxApp, ui: &mut egui::Ui) {
-    ui.separator();
-    ui.label(egui::RichText::new("本地 VAD").strong());
-    ui.checkbox(
-        &mut app.drafts.vad.enabled,
-        "启用本地 VAD（关闭后音频全量上传）",
-    );
-
-    ui.add_enabled_ui(app.drafts.vad.enabled, |ui| {
-        ui.horizontal(|ui| {
-            ui.label("起音阈值");
-            ui.add(
-                egui::DragValue::new(&mut app.drafts.vad.threshold)
-                    .range(0.01..=0.99)
-                    .speed(0.01)
-                    .max_decimals(2),
-            );
-            ui.label(egui::RichText::new("(0, 1)；低于 threshold - 0.15 视为静音").weak());
-        });
-        ui.horizontal(|ui| {
-            ui.label("静音结束时长");
-            ui.add(
-                egui::DragValue::new(&mut app.drafts.vad.min_silence_ms)
-                    .range(0..=5000)
-                    .speed(10.0)
-                    .suffix(" ms"),
-            );
-            ui.label(egui::RichText::new("低于负阈值持续多久判定说完").weak());
-        });
-        ui.horizontal(|ui| {
-            ui.label("句末补发静音");
-            ui.add(
-                egui::DragValue::new(&mut app.drafts.vad.tail_ms)
-                    .range(0..=5000)
-                    .speed(10.0)
-                    .suffix(" ms"),
-            );
-            ui.label(egui::RichText::new("用于触发服务端 sentence_end").weak());
-        });
-        ui.checkbox(
-            &mut app.drafts.vad.debug,
-            "打印每个 chunk 的 VAD 决策（排障用）",
-        );
-    });
-
-    ui.add_space(4.0);
-    let action = widgets::save_row(ui, "保存 VAD 设置", app.vad_settings_dirty());
-    if action.save {
-        app.save_vad_settings();
-    }
-    if action.reset {
-        app.reset_vad_settings();
     }
 }

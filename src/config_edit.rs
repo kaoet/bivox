@@ -162,7 +162,7 @@ mod tests {
         fs::write(&path, original).unwrap();
 
         let config = AppConfig::from_toml_str(
-            "[api]\nkey = \"sk-test\"\n[self]\nmic = true\n[translate]\nshow_source = true\n[vad]\nenabled = true\n",
+            "[api]\nkey = \"sk-test\"\n[self]\nmic = true\n[translate]\nshow_source = true\n",
         )
         .unwrap();
         save(&path, original, &config).unwrap();
@@ -172,7 +172,6 @@ mod tests {
         assert!(written.contains("key = \"sk-test\""));
         assert!(!written.contains("[self]"), "{written}");
         assert!(!written.contains("[translate]"), "{written}");
-        assert!(!written.contains("[vad]"), "{written}");
 
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(supplement_extension(&path, "bak"));

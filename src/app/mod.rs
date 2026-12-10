@@ -29,7 +29,7 @@ use crate::voice::editor;
 pub const WINDOW_TITLE: &str = "Bivox — 超低延迟 VRChat 语音识别、翻译与语音合成";
 
 pub use drafts::Drafts;
-use drafts::{AsrDraft, LocalDraft, OthersDraft, SettingsDraft, TtsDraft, VadDraft};
+use drafts::{AsrDraft, LocalDraft, OthersDraft, SettingsDraft, TtsDraft};
 
 /// 语音合成页顶部「当前音色」的选择方式。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -569,27 +569,6 @@ impl BivoxApp {
             Ok(())
         });
         self.finish_config_write(result, "已保存翻译模型");
-    }
-
-    /// 音频页 VAD 草稿是否与配置不同。
-    pub fn vad_settings_dirty(&self) -> bool {
-        self.drafts.vad.is_dirty(&self.config)
-    }
-
-    /// 保存音频页 VAD 参数；改后按 D20 热重启实时管线。
-    pub fn save_vad_settings(&mut self) {
-        let vad = self.drafts.vad.clone();
-        let result = self.write_config(|config| {
-            vad.apply_to(config);
-            Ok(())
-        });
-        self.finish_config_write(result, "已保存 VAD 设置");
-    }
-
-    /// 放弃音频页 VAD 草稿。
-    pub fn reset_vad_settings(&mut self) {
-        self.drafts.vad = VadDraft::from_config(&self.config);
-        self.errors.remove(&Tab::Audio);
     }
 
     /// 更新 `[audio]` 设备（`None` = 系统默认）；设备名是完整名称（D12）。
@@ -1251,7 +1230,6 @@ fn config_signature(config: &AppConfig) -> String {
          cache={:?}\n\
          input={:?}\n\
          output={:?}\n\
-         vad={}/{}/{}/{}/{}\n\
          chunk={}\n\
          translate.model={}\n\
          translate.granularity={}\n",
@@ -1275,11 +1253,6 @@ fn config_signature(config: &AppConfig) -> String {
         config.cache.file,
         config.audio.input_device,
         config.audio.output_device,
-        config.vad.enabled,
-        config.vad.threshold,
-        config.vad.min_silence_ms,
-        config.vad.tail_ms,
-        config.vad.debug,
         config.chunking.words,
         config.translate.model,
         config.translate.granularity.label(),

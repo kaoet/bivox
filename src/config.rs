@@ -62,15 +62,6 @@ pub const MAX_ASCII_HOTWORD_WORDS: usize = 7;
 /// 百炼音色前缀最大长度（官方：数字+英文字母，不超过 10 个字符）。
 pub const MAX_VOICE_PREFIX_LEN: usize = 10;
 
-/// 本地 VAD 默认起音概率阈值（Silero 官方默认）。
-pub const DEFAULT_VAD_THRESHOLD: f32 = 0.5;
-
-/// 本地 VAD 默认静音结束时长（毫秒）：低于负阈值持续该时长判定语音结束。
-pub const DEFAULT_VAD_MIN_SILENCE_MS: u32 = 500;
-
-/// 本地 VAD 默认句末补发静音时长（毫秒）。
-pub const DEFAULT_VAD_TAIL_MS: u32 = 1000;
-
 /// 默认投机分块词数阈值。
 pub const DEFAULT_CHUNK_WORDS: usize = 6;
 
@@ -126,7 +117,6 @@ pub struct AppConfig {
     pub others: OthersConfig,
     pub vrchat: VrchatConfig,
     pub audio: AudioConfig,
-    pub vad: VadConfig,
     pub chunking: ChunkingConfig,
 
     /// 配置文件所在目录：相对路径（缓存文件、样例音频）均以此为基准。
@@ -301,7 +291,7 @@ impl Default for TranslateConfig {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct LocalConfig {
-    /// 是否采集麦克风；关闭后只能用打字输入（不采集、不上传，也不启动本地 VAD）。
+    /// 是否采集麦克风；关闭后只能用打字输入（不采集、不上传）。
     pub mic: bool,
 
     /// 有序语言列表，首项为默认语言。
@@ -537,40 +527,6 @@ pub struct AudioConfig {
     pub output_device: Option<String>,
 }
 
-/// `[vad]`：本地 Silero VAD 发送门控。
-#[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct VadConfig {
-    /// 是否启用本地 VAD 门控；关闭后全量上传音频。
-    pub enabled: bool,
-
-    /// 起音概率阈值，必须是 (0, 1) 内的有限数。
-    ///
-    /// 低于 `threshold - 0.15` 视为静音。
-    pub threshold: f32,
-
-    /// 低于负阈值持续多久判定语音结束，0–5000 毫秒。
-    pub min_silence_ms: u32,
-
-    /// 语音结束后补发的尾部静音，0–5000 毫秒；用于触发服务端 sentence_end。
-    pub tail_ms: u32,
-
-    /// 打印每个 chunk 的 VAD 概率/阈值/发送决策，用于排障。
-    pub debug: bool,
-}
-
-impl Default for VadConfig {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            threshold: DEFAULT_VAD_THRESHOLD,
-            min_silence_ms: DEFAULT_VAD_MIN_SILENCE_MS,
-            tail_ms: DEFAULT_VAD_TAIL_MS,
-            debug: false,
-        }
-    }
-}
-
 /// `[chunking]`：流式文本分块。
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
@@ -732,16 +688,6 @@ impl AppConfig {
         self.validate_vrchat()?;
         if self.chunking.words == 0 {
             bail!("配置项 [chunking] words 必须大于 0");
-        }
-        if !self.vad.threshold.is_finite() || self.vad.threshold <= 0.0 || self.vad.threshold >= 1.0
-        {
-            bail!("配置项 [vad] threshold 必须是 (0, 1) 内的有效数字");
-        }
-        if self.vad.min_silence_ms > 5_000 {
-            bail!("配置项 [vad] min_silence_ms 不能超过 5000");
-        }
-        if self.vad.tail_ms > 5_000 {
-            bail!("配置项 [vad] tail_ms 不能超过 5000");
         }
         Ok(())
     }
@@ -1227,11 +1173,6 @@ mod tests {
         assert!(config.tts.custom_voices.is_empty());
         assert!(config.audio.input_device.is_none());
         assert!(config.audio.output_device.is_none());
-        assert!(config.vad.enabled);
-        assert_eq!(config.vad.threshold, DEFAULT_VAD_THRESHOLD);
-        assert_eq!(config.vad.min_silence_ms, DEFAULT_VAD_MIN_SILENCE_MS);
-        assert_eq!(config.vad.tail_ms, DEFAULT_VAD_TAIL_MS);
-        assert!(!config.vad.debug);
         assert_eq!(config.chunking.words, DEFAULT_CHUNK_WORDS);
         assert_eq!(config.translate.model, DEFAULT_TRANSLATE_MODEL);
         assert_eq!(
@@ -1303,13 +1244,6 @@ process = "VRChat-test.exe"
 input_device = "Microphone"
 output_device = "CABLE Input"
 
-[vad]
-enabled = false
-threshold = 0.42
-min_silence_ms = 320
-tail_ms = 800
-debug = true
-
 [chunking]
 words = 10
 "#;
@@ -1358,11 +1292,6 @@ words = 10
         assert_eq!(config.vrchat.process, "VRChat-test.exe");
         assert_eq!(config.audio.input_device.as_deref(), Some("Microphone"));
         assert_eq!(config.audio.output_device.as_deref(), Some("CABLE Input"));
-        assert!(!config.vad.enabled);
-        assert_eq!(config.vad.threshold, 0.42);
-        assert_eq!(config.vad.min_silence_ms, 320);
-        assert_eq!(config.vad.tail_ms, 800);
-        assert!(config.vad.debug);
         assert_eq!(config.chunking.words, 10);
     }
 
@@ -1406,13 +1335,6 @@ target = "zh"
 
 [vrchat]
 process = "VRChat.exe"
-
-[vad]
-enabled = true
-threshold = 0.5
-min_silence_ms = 500
-tail_ms = 1000
-debug = false
 "#;
         let config = AppConfig::from_toml_str(text).unwrap();
         let out = config.to_toml_string().unwrap();
@@ -1423,7 +1345,6 @@ debug = false
         assert!(!out.contains("[self]"), "{out}");
         assert!(!out.contains("[others]"), "{out}");
         assert!(!out.contains("[vrchat]"), "{out}");
-        assert!(!out.contains("[vad]"), "{out}");
     }
 
     #[test]
@@ -1477,13 +1398,6 @@ file = "cache/bivox.json"
 input_device = "Microphone"
 output_device = "CABLE Input"
 
-[vad]
-enabled = false
-threshold = 0.42
-min_silence_ms = 320
-tail_ms = 800
-debug = true
-
 [chunking]
 words = 10
 
@@ -1536,11 +1450,6 @@ retention_secs = 12
         assert_eq!(round.tts.custom_voices["foo"].samples[1].rate, 1.0);
         assert_eq!(round.cache.file, PathBuf::from("cache/bivox.json"));
         assert_eq!(round.audio.input_device.as_deref(), Some("Microphone"));
-        assert!(!round.vad.enabled);
-        assert_eq!(round.vad.threshold, 0.42);
-        assert_eq!(round.vad.min_silence_ms, 320);
-        assert_eq!(round.vad.tail_ms, 800);
-        assert!(round.vad.debug);
         assert_eq!(round.chunking.words, 10);
         assert_eq!(round.translate.model, "mt-test");
         assert_eq!(round.translate.granularity, TranslateGranularity::Sentence);
@@ -1554,7 +1463,6 @@ retention_secs = 12
         assert_eq!(round.to_toml_string().unwrap(), out, "序列化应稳定");
         assert_eq!(out.matches("rate = ").count(), 1, "默认语速不应写回: {out}");
         // 浮点按 f32 的最短十进制写回，不出现 0.41999998688697815 这类二进制尾差
-        assert!(out.contains("threshold = 0.42"), "{out}");
         assert!(out.contains("rate = 1.3"), "{out}");
     }
 
@@ -1626,20 +1534,6 @@ retention_secs = 12
             format!("{err:#}").contains("audio"),
             "显式空样例音频路径应被拒绝: {err:#}"
         );
-    }
-
-    #[test]
-    fn invalid_vad_threshold_is_rejected() {
-        for bad in ["0.0", "1.0", "1.5", "-0.2"] {
-            let err = AppConfig::from_toml_str(&format!(
-                "[api]\nkey = \"sk-test\"\n[vad]\nthreshold = {bad}\n"
-            ))
-            .unwrap_err();
-            assert!(
-                format!("{err:#}").contains("[vad] threshold"),
-                "threshold={bad} 应被拒绝: {err:#}"
-            );
-        }
     }
 
     #[test]

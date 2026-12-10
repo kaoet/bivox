@@ -27,7 +27,6 @@ pub struct Drafts {
     pub tts: TtsDraft,
     pub local: LocalDraft,
     pub others: OthersDraft,
-    pub vad: VadDraft,
     pub translate_model: String,
     pub vrchat_process: String,
 }
@@ -44,7 +43,6 @@ impl Drafts {
             tts: TtsDraft::from_config(config, &previous.tts),
             local: LocalDraft::from_config(config),
             others: OthersDraft::from_config(config),
-            vad: VadDraft::from_config(config),
             translate_model: config.translate.model.clone(),
             vrchat_process: config.vrchat.process.clone(),
         }
@@ -295,44 +293,6 @@ impl OthersDraft {
     }
 }
 
-/// `[vad]`（音频页下半部分）。
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct VadDraft {
-    pub enabled: bool,
-    pub threshold: f32,
-    pub min_silence_ms: u32,
-    pub tail_ms: u32,
-    pub debug: bool,
-}
-
-impl VadDraft {
-    pub(super) fn from_config(config: &AppConfig) -> Self {
-        Self {
-            enabled: config.vad.enabled,
-            threshold: config.vad.threshold,
-            min_silence_ms: config.vad.min_silence_ms,
-            tail_ms: config.vad.tail_ms,
-            debug: config.vad.debug,
-        }
-    }
-
-    pub fn is_dirty(&self, config: &AppConfig) -> bool {
-        self.enabled != config.vad.enabled
-            || self.threshold != config.vad.threshold
-            || self.min_silence_ms != config.vad.min_silence_ms
-            || self.tail_ms != config.vad.tail_ms
-            || self.debug != config.vad.debug
-    }
-
-    pub fn apply_to(&self, config: &mut AppConfig) {
-        config.vad.enabled = self.enabled;
-        config.vad.threshold = self.threshold;
-        config.vad.min_silence_ms = self.min_silence_ms;
-        config.vad.tail_ms = self.tail_ms;
-        config.vad.debug = self.debug;
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -364,11 +324,6 @@ target = "zh"
 model = "tts-test"
 dialect = "四川话"
 
-[vad]
-enabled = false
-threshold = 0.42
-min_silence_ms = 320
-
 [chunking]
 words = 10
 
@@ -390,7 +345,6 @@ model = "mt-test"
         assert!(!drafts.tts.is_dirty(&config));
         assert!(!drafts.local.is_dirty(&config));
         assert!(!drafts.others.is_dirty(&config));
-        assert!(!drafts.vad.is_dirty(&config));
         assert!(!drafts.translate_model_dirty(&config));
         assert!(!drafts.vrchat_process_dirty(&config));
 
@@ -400,7 +354,6 @@ model = "mt-test"
         drafts.asr.apply_to(&mut target);
         drafts.local.apply_to(&mut target);
         drafts.others.apply_to(&mut target);
-        drafts.vad.apply_to(&mut target);
         target.translate.model = drafts.translate_model.clone();
 
         assert_eq!(target.api.key, config.api.key);
@@ -411,8 +364,6 @@ model = "mt-test"
         assert_eq!(target.local.target, config.local.target);
         assert!(!target.local.tts);
         assert_eq!(target.others.target, config.others.target);
-        assert_eq!(target.vad.threshold, config.vad.threshold);
-        assert_eq!(target.vad.min_silence_ms, config.vad.min_silence_ms);
         assert_eq!(target.chunking.words, config.chunking.words);
         assert_eq!(target.translate.model, config.translate.model);
     }

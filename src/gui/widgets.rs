@@ -7,7 +7,7 @@ use crate::language::CHINESE_DIALECTS;
 
 /// 页签「保存 / 放弃更改」的点击结果。
 ///
-/// 由 [`save_bar`] / [`save_row`] 返回、调用方读它去改 `BivoxApp`：绘制闭包里只收集
+/// 由 [`save_bar`] 返回、调用方读它去改 `BivoxApp`：绘制闭包里只收集
 /// 意图，不在闭包内同时可变借用整个 `app`。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct TabAction {
@@ -26,16 +26,6 @@ pub fn save_bar(ui: &mut egui::Ui, title: &str, dirty: bool) -> TabAction {
             action = save_buttons(ui, "保存", dirty);
             dirty_mark(ui, dirty);
         });
-    });
-    action
-}
-
-/// 页内小节的「保存 / 放弃更改」按钮行（无标题，如「保存 VAD 设置」）。
-pub fn save_row(ui: &mut egui::Ui, save_label: &str, dirty: bool) -> TabAction {
-    let mut action = TabAction::default();
-    ui.horizontal(|ui| {
-        action = save_buttons(ui, save_label, dirty);
-        dirty_mark(ui, dirty);
     });
     action
 }
