@@ -15,13 +15,14 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use anyhow::Result;
+use anyhow::{Result, anyhow};
 use eframe::egui;
 use tokio::sync::mpsc::{self, UnboundedSender};
 use tokio::task::JoinHandle as TaskHandle;
 
 use crate::audio::meter;
 use crate::client::AsrEvent;
+use crate::client::local_asr::LocalAsrEngine;
 use crate::client::qwen_asr::QwenAsrClient;
 use crate::events::PipelineEvent;
 
@@ -66,7 +67,10 @@ pub struct AsrLineParams<'a> {
     pub model: &'a str,
     pub ws_url: &'a str,
     pub language_hints: Vec<String>,
+    /// 预编译热词列表 ID；`None` = 本次识别不使用热词（本地档始终为 `None`）。
     pub vocabulary_id: Option<String>,
+    /// 本地引擎；`Some` 时走本地识别，忽略云端连接参数。
+    pub local: Option<Arc<LocalAsrEngine>>,
     /// 未门控的 16 kHz 单声道 PCM16 块（来自麦克风或进程环回）。
     pub audio_rx: mpsc::Receiver<Vec<u8>>,
     /// 电平条共享值（f32 bits）。
@@ -87,6 +91,7 @@ pub fn spawn(params: AsrLineParams<'_>) -> Result<AsrLine> {
         ws_url,
         language_hints,
         vocabulary_id,
+        local,
         audio_rx,
         level,
         running,
@@ -113,30 +118,55 @@ pub fn spawn(params: AsrLineParams<'_>) -> Result<AsrLine> {
     let (tx_asr, rx_asr) = mpsc::channel(100);
     let model = model.to_string();
     let ws_url = ws_url.to_string();
-    let task = tokio::spawn(async move {
-        if let Err(err) = QwenAsrClient::run_duplex(
-            api_key,
-            model,
-            ws_url,
-            language_hints,
-            vocabulary_id,
-            level_rx,
-            tx_asr,
-            running,
-        )
-        .await
-        {
-            // 用户主动停止时的连接错误属于预期收尾，不弹错误条
-            if !user_stopped.load(Ordering::SeqCst) {
+    let task = if let Some(engine) = local {
+        // 本地推理是阻塞 CPU 活：放进 spawn_blocking，不占 tokio worker。
+        let user_stopped = user_stopped.clone();
+        tokio::spawn(async move {
+            let result =
+                tokio::task::spawn_blocking(move || engine.run_stream(level_rx, tx_asr, running))
+                    .await;
+            let err = match result {
+                Ok(Ok(())) => None,
+                Ok(Err(err)) => Some(err),
+                Err(join) => Some(anyhow!("本地识别线程异常退出：{join}")),
+            };
+            if let Some(err) = err
+                && !user_stopped.load(Ordering::SeqCst)
+            {
                 // best-effort: 界面可能已退出，失败只上报不阻塞
                 let _ = events.send(PipelineEvent::Error {
-                    context: "语音识别服务异常".to_string(),
+                    context: "本地语音识别异常".to_string(),
                     detail: format!("{err:#}"),
                 });
                 repaint.request_repaint();
             }
-        }
-    });
+        })
+    } else {
+        tokio::spawn(async move {
+            if let Err(err) = QwenAsrClient::run_duplex(
+                api_key,
+                model,
+                ws_url,
+                language_hints,
+                vocabulary_id,
+                level_rx,
+                tx_asr,
+                running,
+            )
+            .await
+            {
+                // 用户主动停止时的连接错误属于预期收尾，不弹错误条
+                if !user_stopped.load(Ordering::SeqCst) {
+                    // best-effort: 界面可能已退出，失败只上报不阻塞
+                    let _ = events.send(PipelineEvent::Error {
+                        context: "语音识别服务异常".to_string(),
+                        detail: format!("{err:#}"),
+                    });
+                    repaint.request_repaint();
+                }
+            }
+        })
+    };
 
     Ok(AsrLine {
         events: Some(rx_asr),

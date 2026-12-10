@@ -16,7 +16,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -25,6 +25,7 @@ use crate::audio::capture::AudioCapture;
 use crate::audio::device::AudioDeviceManager;
 use crate::audio::playback::AudioPlaybackEngine;
 use crate::client::AsrEvent;
+use crate::client::local_asr::LocalAsrEngine;
 use crate::client::qwen_mt::QwenMtClient;
 use crate::client::qwen_tts::{QwenTtsClient, QwenTtsConfig, TtsChunkRequest};
 use crate::config::{AppConfig, AsrProvider};
@@ -179,6 +180,8 @@ struct MicParams {
     ws_url: String,
     languages: Vec<String>,
     vocabulary_id: Option<String>,
+    /// 本地识别引擎（`provider = "local"` 时由会话加载一次，两条线路共享）。
+    local: Option<Arc<LocalAsrEngine>>,
     input_device: Option<String>,
     events: UnboundedSender<PipelineEvent>,
     repaint: eframe::egui::Context,
@@ -228,6 +231,7 @@ fn start_mic_line(params: &MicParams, handle: &PipelineSessionHandle) -> Result<
         ws_url: &params.ws_url,
         language_hints: params.languages.clone(),
         vocabulary_id: params.vocabulary_id.clone(),
+        local: params.local.clone(),
         audio_rx: rx_mic,
         level: handle.mic_level_handle(),
         running: line_running.clone(),
@@ -461,12 +465,17 @@ pub async fn run(
         (None, false) => String::new(),
     };
 
-    // 本地识别引擎尚未接入（M3）；在此之前明确报错，避免静默回退到云端。
-    if config.asr.provider == AsrProvider::Local {
-        return Err(anyhow::anyhow!(
-            "本地识别引擎尚未接入；请先在「语音识别」页把引擎切回「百炼云端」"
-        ));
-    }
+    // 本地识别引擎：整个会话只加载一次（约 5 秒），两条线路共享同一个 recognizer。
+    let local_engine = if config.asr.provider == AsrProvider::Local {
+        let dir = config.local_asr_model_dir();
+        log::info!("正在加载本地识别模型：{}", dir.display());
+        let engine = tokio::task::spawn_blocking(move || LocalAsrEngine::load(&dir))
+            .await
+            .context("加载本地识别模型的任务异常退出")??;
+        Some(Arc::new(engine))
+    } else {
+        None
+    };
 
     // 解析生效音色：系统音色原样返回；`custom:<名字>` 会把所有语言样本并行注册好（可能上传，耗时不定）。
     // `[self] tts = false` 时完全不解析音色（也不上传复刻），只上屏。
@@ -525,6 +534,7 @@ pub async fn run(
         ws_url: inference_ws_url.clone(),
         languages: config.local.languages.clone(),
         vocabulary_id: hotwords.vocabulary_id.clone(),
+        local: local_engine.clone(),
         input_device: config.audio.input_device.clone(),
         events: events.clone(),
         repaint: repaint.clone(),
@@ -606,6 +616,7 @@ pub async fn run(
         model: config.asr.model.clone(),
         ws_url: inference_ws_url,
         vocabulary_id: hotwords.vocabulary_id.clone(),
+        local: local_engine.clone(),
         chunk_words: config.chunking.words,
         process: config.vrchat.process.clone(),
         languages: config.others.languages.clone(),

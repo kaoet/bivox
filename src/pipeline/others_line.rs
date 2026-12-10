@@ -22,6 +22,7 @@ use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 
 use crate::audio::process_capture::{self, ProcessCapture};
 use crate::client::AsrEvent;
+use crate::client::local_asr::LocalAsrEngine;
 use crate::client::qwen_mt::QwenMtClient;
 use crate::config::TranslateGranularity;
 use crate::events::{OthersLineState, OthersStatus, PipelineEvent, Speaker};
@@ -69,6 +70,8 @@ pub struct Params {
     pub model: String,
     pub ws_url: String,
     pub vocabulary_id: Option<String>,
+    /// 本地识别引擎（`provider = "local"` 时由会话加载，与本方线路共享）。
+    pub local: Option<Arc<LocalAsrEngine>>,
     /// 分块词数阈值（`[chunking] words`，翻译分块用）。
     pub chunk_words: usize,
     /// 要采集的进程（exe 文件名，含子进程）。
@@ -91,6 +94,7 @@ struct LineConfig {
     model: String,
     ws_url: String,
     vocabulary_id: Option<String>,
+    local: Option<Arc<LocalAsrEngine>>,
     languages: Vec<String>,
     repaint: egui::Context,
     level: Arc<AtomicU32>,
@@ -148,6 +152,7 @@ pub async fn run(params: Params) {
         model,
         ws_url,
         vocabulary_id,
+        local,
         chunk_words,
         process,
         languages,
@@ -163,6 +168,7 @@ pub async fn run(params: Params) {
         model,
         ws_url,
         vocabulary_id,
+        local,
         languages: languages.clone(),
         repaint: emit.repaint.clone(),
         level,
@@ -298,6 +304,7 @@ async fn start(pid: u32, config: &LineConfig) -> Result<ActiveLine> {
         ws_url: &config.ws_url,
         language_hints: config.languages.clone(),
         vocabulary_id: config.vocabulary_id.clone(),
+        local: config.local.clone(),
         audio_rx: chunks,
         level: config.level.clone(),
         running: line_running.clone(),
