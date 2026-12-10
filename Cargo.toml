@@ -42,7 +42,7 @@ cpal = "0.18"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 toml = "1.1"
-# clap / colored 仅供调试 CLI（src/bin/admin.rs、src/bin/vad_debug.rs），GUI 主程序不用
+# clap / colored 仅供调试 CLI（src/bin/admin.rs、src/bin/loopback_debug.rs），GUI 主程序不用
 clap = { version = "4.5", features = ["derive"] }
 anyhow = "1.0"
 colored = "2.1"
@@ -57,8 +57,6 @@ audioadapter-buffers = "5.2.0"
 rfd = "0.17"
 # VRChat OSC 聊天框：只用来编码 /chatbox/input、/chatbox/typing（见 src/osc.rs）
 rosc = "0.11"
-# 本地 VAD：Silero VAD ONNX 推理（ort；pyke 预编译包把 ONNX Runtime 静态链接进 exe）
-ort = "=2.0.0-rc.15"
 
 # 单实例：按 exe 路径哈希创建命名 Mutex（仅 Windows 需要）
 [target.'cfg(windows)'.dependencies]
