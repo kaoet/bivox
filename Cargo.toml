@@ -1,6 +1,6 @@
 [package]
 name = "bivox"
-version = "0.1.2"
+version = "0.1.3"
 edition = "2024"
 default-run = "bivox"
 description = "超低延迟 VRChat 语音识别、翻译与语音合成"

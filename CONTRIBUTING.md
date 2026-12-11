@@ -7,7 +7,7 @@
 - 用户使用说明：[`README.md`](README.md)
 - AI 代理入口：[`AGENTS.md`](AGENTS.md)（只做导航，不重复本文件规则）
 
-项目已发布（当前 `Cargo.toml` 版本 0.1.2），但仍不兼容旧配置/旧缓存格式（见 `docs/decisions.md` D41）。
+项目已发布（当前 `Cargo.toml` 版本 0.1.3），但仍不兼容旧配置/旧缓存格式（见 `docs/decisions.md` D41）。
 
 ---
 
