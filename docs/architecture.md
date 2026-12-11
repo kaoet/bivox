@@ -84,6 +84,7 @@ src/
 ├── timeline.rs         Timeline：ASR/翻译/打字事件的纯归约（GUI 与 OSC 共用；含句终时间戳）
 ├── http.rs              百炼 HTTP JSON 接口的公共错误类型与响应解析
 ├── language.rs          语言代码集合、脚本统计、LanguageTracker、instruction 映射
+├── text.rs              标点切分共享规则：统一字符集、下一标点切点、完整段+尾巴
 ├── asr/
 │   ├── mod.rs           预编译热词运行期注册（创建/校验/更新/轮询/降级）
 │   ├── api.rs           百炼热词管理 HTTP API（speech-biasing 的 5 个 action）
@@ -435,21 +436,21 @@ TTS 返回的 22050Hz PCM16 进入 `AudioPlaybackHandle` 的队列；输出设�
 
 ## 9. 流式文本分块
 
-`pipeline/chunker.rs` 的输入是 ASR 当前句的**完整文本**（会持续修订）与 `is_sentence_end`，输出一到多个待合成切片。
+`pipeline/chunker.rs` 的输入是 ASR 当前句的**完整文本**（会持续修订）与 `is_sentence_end`，输出一到多个待合成切片。标点字符集与切点扫描在 `src/text.rs` 共用（Edge TTS 也使用同一套规则）。
 
 1. **对齐**：把当前完整文本与已发射文本对齐，找出未消费起点。对齐支持 ASR 修订：
    - 标点插入/删除会被跳过；
    - 实质字符不一致时，在前后 3 个字符窗口内重新同步，否则按“单字替换”推进；
    - 已发射 ≥6 字符但当前文本更短且完全对不上时，视为外部重置。
 2. **句终**：直接把未消费的剩余文本 trim 后作为一个 `is_sentence_end` 切片，然后重置。
-3. **句中标点**：默认策略遇到 `, . ? ! ; :` 或中文标点即切。
+3. **句中标点**：默认策略遇到 `, . ? ! ; :`、中文标点、顿号 `、` 或省略号 `…` 即切；连续标点视为一组。
 4. **无标点时（默认策略）**：
    - 含 CJK：字符数达到 `chunking.words × 2 + guard_tail`（默认 12+3）后切，避免把中英混排的英文单词截断；
    - 无 CJK：空格分词数达到 `chunking.words + guard` 后按词边界切。
 5. **策略开关（`ChunkPolicy`）**：默认 `word_cut = true`、`punctuation_cut = true`、`punctuation_tail_guard = 0`，行为与第 1–4 条一致。
    - `translation_clause()`：关闭词数兜底，只按标点/句终切；标点切点距当前文本末尾不足 3 个字符时**先不切**，等 ASR 文本延展后再切（译文不可撤回，避免送未收敛尾部）；`is_sentence_end` 不受该限制。
    - `translation_sentence()`：只在句终切，句内不送翻译。
-   - 安全尾只作用于标点分支，且仅翻译模式开启；现有 TTS 路径行为与测试不变。
+   - 安全尾只作用于标点分支，且仅翻译模式开启；TTS 路径使用默认策略（无安全尾）。
 6. `emitted_byte_len(full_text)` 返回已送入 TTS 的字节前缀，供字幕分色；该前缀一定是字符边界。
 
 ---

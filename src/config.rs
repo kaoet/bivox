@@ -237,6 +237,9 @@ pub struct TtsConfig {
     /// 用 `BTreeMap` 保证写回顺序可复现。
     pub edge_voices: BTreeMap<String, String>,
 
+    /// 朗读的发音粒度；`provider = "bailian"` 时保留但忽略。
+    pub granularity: TtsGranularity,
+
     /// 自定义（复刻）音色表；键名用于 `voice = "custom:<键名>"`。
     ///
     /// 每个音色至少一个样本，结构见 [`CustomVoiceConfig`]。
@@ -253,6 +256,7 @@ impl Default for TtsConfig {
             voice: DEFAULT_VOICE.to_string(),
             dialect: language::DEFAULT_CHINESE_DIALECT.to_string(),
             edge_voices: BTreeMap::new(),
+            granularity: TtsGranularity::Chunk,
             custom_voices: HashMap::new(),
         }
     }
@@ -336,6 +340,39 @@ impl TtsProvider {
         match self {
             Self::Bailian => "bailian",
             Self::Edge => "edge",
+        }
+    }
+}
+
+/// `[tts] granularity`：朗读的发音粒度。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TtsGranularity {
+    /// 每来一个 chunk 就合成（延迟最低，句内可能停顿）。
+    #[default]
+    Chunk,
+    /// 累积到标点切一段合成。
+    Punctuation,
+    /// 累积到句终整句合成。
+    Sentence,
+}
+
+impl TtsGranularity {
+    /// 配置/日志里的稳定写法。
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Chunk => "chunk",
+            Self::Punctuation => "punctuation",
+            Self::Sentence => "sentence",
+        }
+    }
+
+    /// 界面上显示的名字。
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::Chunk => "逐块",
+            Self::Punctuation => "按标点",
+            Self::Sentence => "整句",
         }
     }
 }
@@ -1323,6 +1360,11 @@ mod tests {
             TtsProvider::Bailian,
             "默认使用百炼合成"
         );
+        assert_eq!(
+            config.tts.granularity,
+            TtsGranularity::Chunk,
+            "Edge 发音粒度默认逐块"
+        );
         assert_eq!(config.tts.voice, DEFAULT_VOICE);
         assert_eq!(
             config.tts.dialect,
@@ -1913,6 +1955,7 @@ key = "sk-test"
 
 [tts]
 provider = "edge"
+granularity = "sentence"
 
 [tts.edge_voices]
 zh = "zh-HK-HiuGaaiNeural"
@@ -1921,6 +1964,7 @@ no = "nb-NO-PernilleNeural"
 "#;
         let config = AppConfig::from_toml_str(text).unwrap();
         assert_eq!(config.tts.provider, TtsProvider::Edge);
+        assert_eq!(config.tts.granularity, TtsGranularity::Sentence);
         assert_eq!(config.tts_sample_rate(), 24_000);
         assert_eq!(
             config.tts.edge_voices["fil"], "fil-PH-BlessicaNeural",
@@ -1929,6 +1973,7 @@ no = "nb-NO-PernilleNeural"
         assert!(!config.requires_api_key(), "Edge TTS 不需要 Key");
         let out = config.to_toml_string().unwrap();
         assert!(out.contains("[tts.edge_voices]"), "{out}");
+        assert!(out.contains("granularity = \"sentence\""), "{out}");
         assert!(out.contains("zh = \"zh-HK-HiuGaaiNeural\""), "{out}");
 
         for (language, voice) in [

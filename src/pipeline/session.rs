@@ -595,6 +595,7 @@ pub async fn run(
                 TtsProvider::Edge => {
                     let edge_config = EdgeTtsConfig {
                         voices: config.tts.edge_voices.clone(),
+                        granularity: config.tts.granularity,
                     };
                     let tts_playback = tts_playback.clone();
                     let events = events.clone();

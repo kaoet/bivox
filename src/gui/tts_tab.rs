@@ -20,7 +20,7 @@ use eframe::egui;
 
 use crate::app::{BivoxApp, Tab};
 use crate::client::edge_voices;
-use crate::config::{DEFAULT_SAMPLE_RATE, DEFAULT_TTS_MODEL, TtsProvider};
+use crate::config::{DEFAULT_SAMPLE_RATE, DEFAULT_TTS_MODEL, TtsGranularity, TtsProvider};
 use crate::gui::{tts_current_voice, tts_voice_editor, widgets};
 use crate::language::{CLONING_LANGUAGES, language_display_name};
 use crate::voice::editor::{SampleDraft, VoiceDraft};
@@ -304,6 +304,27 @@ fn show_edge_voices(app: &mut BivoxApp, ui: &mut egui::Ui) {
         .weak(),
     );
     ui.label(egui::RichText::new("每个语言可单独指定音色；未指定的语言使用默认音色。").weak());
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        ui.label("发音粒度");
+        egui::ComboBox::from_id_salt("tts_granularity")
+            .selected_text(app.drafts.tts.granularity.display_name())
+            .width(120.0)
+            .show_ui(ui, |ui| {
+                for granularity in [
+                    TtsGranularity::Chunk,
+                    TtsGranularity::Punctuation,
+                    TtsGranularity::Sentence,
+                ] {
+                    ui.selectable_value(
+                        &mut app.drafts.tts.granularity,
+                        granularity,
+                        granularity.display_name(),
+                    );
+                }
+            });
+        ui.label(egui::RichText::new("逐块延迟最低；按标点/整句更连贯，但会多等一点文本。").weak());
+    });
     ui.add_space(4.0);
 
     let all = edge_voices::current();

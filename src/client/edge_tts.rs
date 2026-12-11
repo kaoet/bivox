@@ -2,15 +2,15 @@
 //!
 //! 协议由 `msedge-tts` 负责（Sec-MS-GEC 鉴权、SSML、MP3 流）；本模块负责：
 //! - 按句子的语言选择 Edge 音色（`[tts.edge_voices]` 覆盖 → 默认映射）；
-//! - 逐 chunk 合成：收到一个 `TtsChunkRequest` 就发一次 SSML，不等句终；
-//! - 每个 chunk 的 MP3 先完整收下，再用 `minimp3` 解码、去掉首尾静音后推进
+//! - 按 `[tts] granularity` 把输入 chunk 合并/切分成待合成文本（默认逐块）；
+//! - 每个文本段先完整收下 MP3，再用 `minimp3` 解码、去掉首尾静音后推进
 //!   `AudioPlaybackHandle`（24 kHz 单声道）。
 //!
-//! 为什么按 chunk 完整解码而不是边收边解：Edge 每个 turn 末尾会发一个空音频帧，
-//! 直接喂给流式解码器会被当成 EOF，导致只播出该 chunk 的前几帧；而且 Edge 的
-//! 音频首尾带明显静音，逐 chunk 合成时必须在边界处裁掉，否则句内全是停顿。
+//! 为什么完整解码而不是边收边解：Edge 每个 turn 末尾会发一个空音频帧，
+//! 直接喂给流式解码器会被当成 EOF，导致只播出该段的前几帧；而且 Edge 的
+//! 音频首尾带明显静音，分段合成时必须在边界处裁掉，否则句内全是停顿。
 //!
-//! 失败语义：单 chunk 失败重连一次后跳过并告警；无法建连时返回错误，
+//! 失败语义：单段合成失败重连一次后跳过并告警；无法建连时返回错误，
 //! 由会话上报「语音合成服务异常」。不自动切换云端。
 
 use std::collections::{BTreeMap, HashSet};
@@ -25,7 +25,9 @@ use tokio::sync::mpsc::Receiver;
 use crate::audio::playback::AudioPlaybackHandle;
 use crate::client::edge_voices;
 use crate::client::qwen_tts::TtsChunkRequest;
+use crate::config::TtsGranularity;
 use crate::language::canonical_language;
+use crate::text::split_at_punctuation;
 
 /// Edge 朗读输出格式（24 kHz / 48 kbps / 单声道 MP3）。
 const AUDIO_FORMAT: &str = "audio-24khz-48kbitrate-mono-mp3";
@@ -41,6 +43,8 @@ const SILENCE_THRESHOLD: u16 = 300;
 pub struct EdgeTtsConfig {
     /// `[tts.edge_voices]`：语言 → Edge ShortName；未写的语言用默认映射。
     pub voices: BTreeMap<String, String>,
+    /// `[tts] granularity`：chunk / punctuation / sentence。
+    pub granularity: TtsGranularity,
 }
 
 /// 启动 Edge TTS 任务（阻塞线程；由 `spawn_blocking` 调用）。
@@ -68,7 +72,7 @@ pub fn run_duplex(
     result
 }
 
-/// 消费 `TtsChunkRequest`：逐 chunk 合成、解码并播放，失败时重连一次。
+/// 消费 `TtsChunkRequest`：按 `[tts] granularity` 合成、解码并播放。
 fn run_chunks(
     config: &EdgeTtsConfig,
     rx_chunks: &mut Receiver<TtsChunkRequest>,
@@ -78,45 +82,135 @@ fn run_chunks(
     warned: &mut HashSet<String>,
     on_warning: &impl Fn(String),
 ) -> Result<()> {
-    while running.load(Ordering::SeqCst) {
+    let mut segmenter = TtsSegmenter::new(config.granularity);
+    let mut synth = SynthContext {
+        connection,
+        config,
+        playback,
+        warned,
+        on_warning,
+    };
+
+    'chunks: while running.load(Ordering::SeqCst) {
         let Some(chunk) = rx_chunks.blocking_recv() else {
             break;
         };
         if !running.load(Ordering::SeqCst) {
             break;
         }
-        if chunk.text.trim().is_empty() {
-            // 句终收口用的空切片：Edge 没有 finish-task，不需要动作。
-            continue;
+        for (text, language, rate) in segmenter.push(&chunk) {
+            if synth.synthesize(&text, rate, &language).is_err() {
+                break 'chunks;
+            }
         }
-        let voice = voice_for(config, &chunk.language, warned, on_warning);
-        let audio = match connection.synthesize(&chunk, &voice) {
+    }
+    Ok(())
+}
+
+/// 按发音粒度把输入 chunk 合并/切分成待合成的文本段。
+struct TtsSegmenter {
+    granularity: TtsGranularity,
+    buffer: String,
+    language: String,
+    rate: f32,
+}
+
+impl TtsSegmenter {
+    fn new(granularity: TtsGranularity) -> Self {
+        Self {
+            granularity,
+            buffer: String::new(),
+            language: String::from("zh"),
+            rate: 1.0,
+        }
+    }
+
+    /// 返回本次可以送合成的片段；未完成的尾巴留在 `buffer` 里。
+    fn push(&mut self, chunk: &TtsChunkRequest) -> Vec<(String, String, f32)> {
+        let mut ready = Vec::new();
+        if !chunk.text.trim().is_empty() {
+            match self.granularity {
+                TtsGranularity::Chunk => {
+                    ready.push((chunk.text.clone(), chunk.language.clone(), chunk.rate));
+                }
+                TtsGranularity::Punctuation => {
+                    self.buffer.push_str(&chunk.text);
+                    self.language = chunk.language.clone();
+                    self.rate = chunk.rate;
+                    let (segments, remainder) = split_at_punctuation(&self.buffer);
+                    self.buffer = remainder;
+                    for segment in segments {
+                        ready.push((segment, self.language.clone(), self.rate));
+                    }
+                }
+                TtsGranularity::Sentence => {
+                    self.buffer.push_str(&chunk.text);
+                    self.language = chunk.language.clone();
+                    self.rate = chunk.rate;
+                }
+            }
+        }
+
+        if chunk.is_sentence_end
+            && matches!(
+                self.granularity,
+                TtsGranularity::Punctuation | TtsGranularity::Sentence
+            )
+        {
+            let tail = std::mem::take(&mut self.buffer);
+            if !tail.trim().is_empty() {
+                ready.push((tail, self.language.clone(), self.rate));
+            }
+        }
+        ready
+    }
+}
+
+/// 合成一段文本所需的连接、播放与告警上下文。
+struct SynthContext<'a> {
+    connection: &'a mut Connection,
+    config: &'a EdgeTtsConfig,
+    playback: &'a AudioPlaybackHandle,
+    warned: &'a mut HashSet<String>,
+    on_warning: &'a dyn Fn(String),
+}
+
+impl SynthContext<'_> {
+    /// 合成一段文本：失败时重连重试一次，仍失败则告警并跳过。
+    fn synthesize(&mut self, text: &str, rate: f32, language: &str) -> Result<()> {
+        if text.trim().is_empty() {
+            return Ok(());
+        }
+        let voice = voice_for(self.config, language, self.warned, self.on_warning);
+        let audio = match self.connection.synthesize(text, rate, &voice) {
             Ok(audio) => audio,
             Err(error) => {
-                on_warning(format!("Edge 合成失败，重连后重试：{error:#}"));
+                (self.on_warning)(format!("Edge 合成失败，重连后重试：{error:#}"));
                 match Connection::connect() {
                     Ok(new_connection) => {
-                        *connection = new_connection;
-                        match connection.synthesize(&chunk, &voice) {
+                        *self.connection = new_connection;
+                        match self.connection.synthesize(text, rate, &voice) {
                             Ok(audio) => audio,
                             Err(error) => {
-                                on_warning(format!("Edge 合成重试仍失败，跳过该片段：{error:#}"));
-                                continue;
+                                (self.on_warning)(format!(
+                                    "Edge 合成重试仍失败，跳过该片段：{error:#}"
+                                ));
+                                return Ok(());
                             }
                         }
                     }
                     Err(error) => {
-                        on_warning(format!("Edge 朗读重连失败，停止本会话合成：{error:#}"));
-                        break;
+                        (self.on_warning)(format!("Edge 朗读重连失败，停止本会话合成：{error:#}"));
+                        return Err(error);
                     }
                 }
             }
         };
-        if let Err(error) = decode_and_push(&audio, playback) {
-            on_warning(format!("Edge 音频解码失败，跳过该片段：{error:#}"));
+        if let Err(error) = decode_and_push(&audio, self.playback) {
+            (self.on_warning)(format!("Edge 音频解码失败，跳过该片段：{error:#}"));
         }
+        Ok(())
     }
-    Ok(())
 }
 
 /// 当前片段应使用的音色。
@@ -124,7 +218,7 @@ fn voice_for(
     config: &EdgeTtsConfig,
     language: &str,
     warned: &mut HashSet<String>,
-    on_warning: &impl Fn(String),
+    on_warning: &dyn Fn(String),
 ) -> String {
     let language = canonical_language(language);
     let configured = config
@@ -158,17 +252,17 @@ impl Connection {
         Ok(Self { sender, receiver })
     }
 
-    /// 合成一个 chunk，返回完整 MP3 字节（跳过只有头的空音频帧）。
-    fn synthesize(&mut self, chunk: &TtsChunkRequest, voice: &str) -> Result<Vec<u8>> {
+    /// 合成一段文本，返回完整 MP3 字节（跳过只有头的空音频帧）。
+    fn synthesize(&mut self, text: &str, rate: f32, voice: &str) -> Result<Vec<u8>> {
         let config = SpeechConfig {
             voice_name: voice.to_string(),
             audio_format: AUDIO_FORMAT.to_string(),
             pitch: 0,
-            rate: rate_percent(chunk.rate),
+            rate: rate_percent(rate),
             volume: 0,
         };
         self.sender
-            .send(&escape_ssml(&chunk.text), &config)
+            .send(&escape_ssml(text), &config)
             .context("发送 Edge 合成请求失败")?;
         let mut audio = Vec::new();
         loop {
@@ -260,6 +354,7 @@ mod tests {
     fn config() -> EdgeTtsConfig {
         EdgeTtsConfig {
             voices: BTreeMap::new(),
+            granularity: TtsGranularity::Chunk,
         }
     }
 
@@ -310,6 +405,51 @@ mod tests {
         assert_eq!(
             escape_ssml("A&B <C> \"D\" 'E'"),
             "A&amp;B &lt;C&gt; &quot;D&quot; &apos;E&apos;"
+        );
+    }
+
+    fn request(text: &str, sentence_end: bool) -> TtsChunkRequest {
+        TtsChunkRequest {
+            text: text.to_string(),
+            is_sentence_end: sentence_end,
+            voice: String::new(),
+            rate: 1.0,
+            language: "zh".to_string(),
+        }
+    }
+
+    #[test]
+    fn chunk_granularity_emits_every_chunk_immediately() {
+        let mut segmenter = TtsSegmenter::new(TtsGranularity::Chunk);
+        assert_eq!(
+            segmenter.push(&request("你好，", false)),
+            vec![("你好，".to_string(), "zh".to_string(), 1.0)]
+        );
+        assert!(segmenter.push(&request("", true)).is_empty());
+    }
+
+    #[test]
+    fn punctuation_granularity_emits_on_marks_and_flushes_tail() {
+        let mut segmenter = TtsSegmenter::new(TtsGranularity::Punctuation);
+        assert_eq!(
+            segmenter.push(&request("你好，世", false)),
+            vec![("你好，".to_string(), "zh".to_string(), 1.0)]
+        );
+        assert!(segmenter.push(&request("界", false)).is_empty());
+        assert_eq!(
+            segmenter.push(&request("", true)),
+            vec![("世界".to_string(), "zh".to_string(), 1.0)]
+        );
+    }
+
+    #[test]
+    fn sentence_granularity_waits_for_sentence_end() {
+        let mut segmenter = TtsSegmenter::new(TtsGranularity::Sentence);
+        assert!(segmenter.push(&request("你好，", false)).is_empty());
+        assert!(segmenter.push(&request("世界", false)).is_empty());
+        assert_eq!(
+            segmenter.push(&request("", true)),
+            vec![("你好，世界".to_string(), "zh".to_string(), 1.0)]
         );
     }
 

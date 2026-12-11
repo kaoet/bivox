@@ -13,8 +13,8 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use crate::config::{
-    AppConfig, AsrProvider, CUSTOM_VOICE_PREFIX, DEFAULT_VOICE, TtsProvider, normalize_hotwords,
-    normalize_languages, normalize_target,
+    AppConfig, AsrProvider, CUSTOM_VOICE_PREFIX, DEFAULT_VOICE, TtsGranularity, TtsProvider,
+    normalize_hotwords, normalize_languages, normalize_target,
 };
 use crate::voice::editor::{self, VoiceDraft};
 
@@ -143,6 +143,8 @@ pub struct TtsDraft {
     pub dialect: String,
     /// `[tts.edge_voices]`：语言 → Edge 音色。
     pub edge_voices: BTreeMap<String, String>,
+    /// `[tts] granularity`：Edge 发音粒度。
+    pub granularity: TtsGranularity,
     /// 自定义音色草稿（保存前只改这里）。
     pub drafts: Vec<VoiceDraft>,
     /// 「当前音色」选择方式。
@@ -160,6 +162,7 @@ impl TtsDraft {
             model: config.tts.model.clone(),
             dialect: config.tts.dialect.clone(),
             edge_voices: config.tts.edge_voices.clone(),
+            granularity: config.tts.granularity,
             drafts: editor::drafts_from_config(config),
             mode: previous.mode,
             input: previous.input.clone(),
@@ -228,6 +231,7 @@ impl TtsDraft {
     pub fn is_dirty(&self, config: &AppConfig) -> bool {
         self.provider != config.tts.provider
             || self.edge_voices != config.tts.edge_voices
+            || self.granularity != config.tts.granularity
             || self.model_dirty(config)
             || self.dialect_dirty(config)
             || self.voices_dirty(config)
@@ -394,6 +398,11 @@ model = "mt-test"
         assert!(!drafts.tts.is_dirty(&config));
         assert_eq!(drafts.tts.provider, config.tts.provider);
         assert_eq!(drafts.tts.edge_voices, config.tts.edge_voices);
+        assert_eq!(drafts.tts.granularity, config.tts.granularity);
+
+        let mut changed_granularity = drafts.clone();
+        changed_granularity.tts.granularity = crate::config::TtsGranularity::Sentence;
+        assert!(changed_granularity.tts.is_dirty(&config));
 
         let mut changed_voice = drafts.clone();
         changed_voice

@@ -1,3 +1,5 @@
+use crate::text::next_punctuation_end;
+
 pub struct TextChunker {
     emitted_text: String,
     chunk_word_threshold: usize,
@@ -54,10 +56,6 @@ pub struct TextChunk {
     pub chunk_text: String,
     pub is_sentence_end: bool,
 }
-
-const SENTENCE_PUNCTUATION: &[char] = &[
-    ',', '.', '?', '!', ';', ':', '，', '。', '？', '！', '；', '：', '…',
-];
 
 fn is_cjk_punctuation(c: char) -> bool {
     matches!(
@@ -282,15 +280,15 @@ impl TextChunker {
             //    翻译模式要求标点离开 ASR 不稳定尾部后再切：切点之后的字符数不足
             //    guard 时先跳过，等文本继续延展（句终分支不受此限制）。
             if self.policy.punctuation_cut {
-                for (idx, ch) in pending_slice.char_indices() {
-                    if SENTENCE_PUNCTUATION.contains(&ch) {
-                        let cut = idx + ch.len_utf8();
-                        let tail_chars = pending_slice[cut..].chars().count();
-                        if tail_chars >= self.policy.punctuation_tail_guard {
-                            cut_point = Some(cut);
-                            break;
-                        }
+                let mut search = 0;
+                while let Some(end) = next_punctuation_end(&pending_slice[search..]) {
+                    let cut = search + end;
+                    let tail_chars = pending_slice[cut..].chars().count();
+                    if tail_chars >= self.policy.punctuation_tail_guard {
+                        cut_point = Some(cut);
+                        break;
                     }
+                    search = cut;
                 }
             }
 
@@ -460,6 +458,24 @@ mod tests {
         assert_eq!(chunks.len(), 2);
         assert_eq!(chunks[0].chunk_text, "你好，");
         assert_eq!(chunks[1].chunk_text, "世界！");
+    }
+
+    #[test]
+    fn test_shared_cjk_punctuation_split() {
+        let mut chunker = TextChunker::new(6);
+        let chunks = chunker.process_stream("一、二…三", false);
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[0].chunk_text, "一、");
+        assert_eq!(chunks[1].chunk_text, "二…");
+    }
+
+    #[test]
+    fn test_translation_clause_guard_applies_to_shared_marks() {
+        let mut chunker = TextChunker::with_policy(6, ChunkPolicy::translation_clause());
+        assert!(chunker.process_stream("一、", false).is_empty());
+        let chunks = chunker.process_stream("一、二…三", false);
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks[0].chunk_text, "一、");
     }
 
     #[test]

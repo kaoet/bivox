@@ -28,5 +28,6 @@ pub mod paths;
 pub mod pipeline;
 #[cfg(windows)]
 pub mod single_instance;
+pub mod text;
 pub mod timeline;
 pub mod voice;

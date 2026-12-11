@@ -325,6 +325,7 @@ impl BivoxApp {
         config_edit::update(&self.paths.config_file, |config| {
             config.tts.provider = tts.provider;
             config.tts.edge_voices = tts.edge_voices.clone();
+            config.tts.granularity = tts.granularity;
             if model_dirty {
                 let model = tts.model.trim();
                 if model.is_empty() && tts.provider == TtsProvider::Bailian {
@@ -1243,6 +1244,7 @@ fn config_signature(config: &AppConfig) -> String {
          voice={}\n\
          dialect={}\n\
          tts.edge_voices={:?}\n\
+         tts.granularity={}\n\
          cache={:?}\n\
          input={:?}\n\
          output={:?}\n\
@@ -1270,6 +1272,7 @@ fn config_signature(config: &AppConfig) -> String {
         config.tts.voice,
         config.tts.dialect,
         config.tts.edge_voices,
+        config.tts.granularity.label(),
         config.cache.file,
         config.audio.input_device,
         config.audio.output_device,
@@ -1642,10 +1645,20 @@ show_source = true
              [tts.edge_voices]\nzh = \"zh-CN-YunxiNeural\"\n",
         )
         .unwrap();
+        let edge_sentence = crate::config::AppConfig::from_toml_str(
+            "[api]\nkey = \"sk-test\"\n[tts]\nprovider = \"edge\"\ngranularity = \"sentence\"\n\
+             [tts.edge_voices]\nzh = \"zh-CN-YunxiNeural\"\n",
+        )
+        .unwrap();
         assert_ne!(
             config_signature(&base),
             config_signature(&edge),
             "TTS 引擎与 Edge 音色必须进指纹"
+        );
+        assert_ne!(
+            config_signature(&edge),
+            config_signature(&edge_sentence),
+            "发音粒度必须进指纹"
         );
     }
 
