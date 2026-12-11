@@ -89,6 +89,11 @@ windows-core = "0.62"
 # 把 assets/bivox.ico 写进 exe 资源（资源管理器/任务栏里的文件图标）
 winres = "0.1"
 
+# 本地补丁：上游 0.4.1 仍连 speech.platform.bing.com，在部分网络/地区会被
+# 重置；改为 Edge Read Aloud 新端点 api.msedgeservices.com。
+[patch.crates-io]
+msedge-tts = { path = "vendor/msedge-tts" }
+
 [profile.release]
 lto = "thin"
 strip = true

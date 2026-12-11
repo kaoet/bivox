@@ -432,12 +432,12 @@ model = "mt-test"
         let mut asr = AsrDraft::from_config(&config);
         assert!(!asr.is_dirty(&config));
 
-        asr.provider = AsrProvider::Bailian;
+        asr.provider = AsrProvider::Local;
         assert!(asr.is_dirty(&config), "切换引擎应让本页变脏");
 
         let mut target = AppConfig::default();
         asr.apply_to(&mut target);
-        assert_eq!(target.asr.provider, AsrProvider::Bailian);
+        assert_eq!(target.asr.provider, AsrProvider::Local);
     }
 
     #[test]

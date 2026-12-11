@@ -16,6 +16,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use msedge_tts::tts::SpeechConfig;
@@ -37,6 +38,10 @@ const SILENCE_PAD_SAMPLES: usize = 1200;
 
 /// 判定静音的幅度阈值（约 0.9% 满量程）。
 const SILENCE_THRESHOLD: u16 = 300;
+
+/// Edge 返回 429 后的初始冷却时间；连续 429 时指数退避到此上限。
+const RATE_LIMIT_INITIAL: Duration = Duration::from_secs(15);
+const RATE_LIMIT_MAX: Duration = Duration::from_secs(120);
 
 /// Edge TTS 运行配置。
 #[derive(Debug, Clone)]
@@ -83,11 +88,15 @@ fn run_chunks(
     on_warning: &impl Fn(String),
 ) -> Result<()> {
     let mut segmenter = TtsSegmenter::new(config.granularity);
+    let mut bad_voices = HashSet::new();
     let mut synth = SynthContext {
         connection,
         config,
         playback,
         warned,
+        bad_voices: &mut bad_voices,
+        retry_after: None,
+        rate_limit_backoff: RATE_LIMIT_INITIAL,
         on_warning,
     };
 
@@ -172,44 +181,136 @@ struct SynthContext<'a> {
     config: &'a EdgeTtsConfig,
     playback: &'a AudioPlaybackHandle,
     warned: &'a mut HashSet<String>,
+    /// 服务端拒绝过的音色；后续片段直接改用默认音色。
+    bad_voices: &'a mut HashSet<String>,
+    /// 429 冷却截止时间；冷却期内直接丢弃片段，避免继续打服务端。
+    retry_after: Option<Instant>,
+    /// 429 指数退避的当前间隔。
+    rate_limit_backoff: Duration,
     on_warning: &'a dyn Fn(String),
 }
 
 impl SynthContext<'_> {
-    /// 合成一段文本：失败时重连重试一次，仍失败则告警并跳过。
+    /// 合成一段文本：失败时重连重试；429 时冷却退避；音色被服务端拒绝时回退默认音色。
     fn synthesize(&mut self, text: &str, rate: f32, language: &str) -> Result<()> {
         if text.trim().is_empty() {
             return Ok(());
         }
-        let voice = voice_for(self.config, language, self.warned, self.on_warning);
+        if let Some(deadline) = self.retry_after {
+            if Instant::now() < deadline {
+                log::debug!("Edge TTS 限流冷却中，跳过该片段");
+                return Ok(());
+            }
+            self.retry_after = None;
+        }
+        let voice = voice_for(
+            self.config,
+            language,
+            self.warned,
+            self.bad_voices,
+            self.on_warning,
+        );
+        if !self.connection.can_write() {
+            match Connection::connect() {
+                Ok(connection) => {
+                    *self.connection = connection;
+                    log::info!("Edge 朗读连接已关闭，已静默重连");
+                }
+                Err(error) => {
+                    if Self::is_rate_limited(&error) {
+                        self.enter_rate_limit(&error);
+                        return Ok(());
+                    }
+                    (self.on_warning)(format!(
+                        "Edge 朗读连接已关闭，重连失败，跳过该片段：{error:#}"
+                    ));
+                    return Ok(());
+                }
+            }
+        }
         let audio = match self.connection.synthesize(text, rate, &voice) {
             Ok(audio) => audio,
-            Err(error) => {
-                (self.on_warning)(format!("Edge 合成失败，重连后重试：{error:#}"));
-                match Connection::connect() {
-                    Ok(new_connection) => {
-                        *self.connection = new_connection;
-                        match self.connection.synthesize(text, rate, &voice) {
-                            Ok(audio) => audio,
+            Err(first_error) => {
+                if Self::is_rate_limited(&first_error) {
+                    self.enter_rate_limit(&first_error);
+                    return Ok(());
+                }
+                log::info!("Edge 合成失败（音色 {voice}），静默重连重试：{first_error:#}");
+                match Self::reconnect_and_synthesize(self.connection, text, rate, &voice) {
+                    Ok(audio) => {
+                        log::info!("Edge 重连后合成成功");
+                        audio
+                    }
+                    Err(second_error) => {
+                        if Self::is_rate_limited(&second_error) {
+                            self.enter_rate_limit(&second_error);
+                            return Ok(());
+                        }
+                        let default = edge_voices::default_voice(language).to_string();
+                        if voice == default {
+                            (self.on_warning)(format!(
+                                "Edge 合成重试仍失败，跳过该片段：{second_error:#}"
+                            ));
+                            return Ok(());
+                        }
+                        log::info!(
+                            "Edge 音色 {voice} 重试仍失败，改用默认音色 {default}：{second_error:#}"
+                        );
+                        match Self::reconnect_and_synthesize(self.connection, text, rate, &default)
+                        {
+                            Ok(audio) => {
+                                let key = format!("{}:{voice}", canonical_language(language));
+                                self.bad_voices.insert(key);
+                                log::info!("Edge 音色 {default} 已接管；本次会话不再尝试原音色");
+                                audio
+                            }
                             Err(error) => {
+                                if Self::is_rate_limited(&error) {
+                                    self.enter_rate_limit(&error);
+                                    return Ok(());
+                                }
                                 (self.on_warning)(format!(
-                                    "Edge 合成重试仍失败，跳过该片段：{error:#}"
+                                    "Edge 默认音色重试仍失败，跳过该片段：{error:#}"
                                 ));
                                 return Ok(());
                             }
                         }
                     }
-                    Err(error) => {
-                        (self.on_warning)(format!("Edge 朗读重连失败，停止本会话合成：{error:#}"));
-                        return Err(error);
-                    }
                 }
             }
         };
+        self.rate_limit_backoff = RATE_LIMIT_INITIAL;
         if let Err(error) = decode_and_push(&audio, self.playback) {
             (self.on_warning)(format!("Edge 音频解码失败，跳过该片段：{error:#}"));
         }
         Ok(())
+    }
+
+    /// 进入 429 冷却并只告警一次；后续片段在冷却期内静默丢弃。
+    fn enter_rate_limit(&mut self, error: &anyhow::Error) {
+        let wait = self.rate_limit_backoff;
+        self.retry_after = Some(Instant::now() + wait);
+        self.rate_limit_backoff = (wait * 2).min(RATE_LIMIT_MAX);
+        let detail = error.to_string();
+        (self.on_warning)(format!(
+            "Edge TTS 请求被限流，暂停合成 {} 秒：{detail}",
+            wait.as_secs()
+        ));
+    }
+
+    fn is_rate_limited(error: &anyhow::Error) -> bool {
+        let text = format!("{error:#}");
+        text.contains("429") || text.contains("Too Many Requests")
+    }
+
+    fn reconnect_and_synthesize(
+        connection: &mut Connection,
+        text: &str,
+        rate: f32,
+        voice: &str,
+    ) -> Result<Vec<u8>> {
+        *connection = Connection::connect()?;
+        connection.synthesize(text, rate, voice)
     }
 }
 
@@ -218,6 +319,7 @@ fn voice_for(
     config: &EdgeTtsConfig,
     language: &str,
     warned: &mut HashSet<String>,
+    bad_voices: &HashSet<String>,
     on_warning: &dyn Fn(String),
 ) -> String {
     let language = canonical_language(language);
@@ -227,6 +329,9 @@ fn voice_for(
         .map(String::as_str)
         .filter(|voice| !voice.is_empty());
     if let Some(voice) = configured {
+        if bad_voices.contains(&format!("{language}:{voice}")) {
+            return edge_voices::default_voice(language).to_string();
+        }
         if edge_voices::is_valid(language, voice) {
             return voice.to_string();
         }
@@ -250,6 +355,11 @@ impl Connection {
     fn connect() -> Result<Self> {
         let (sender, receiver) = stream::msedge_tts_split()?;
         Ok(Self { sender, receiver })
+    }
+
+    /// 发送前检查底层 WebSocket 是否仍可写（服务端关闭后为 false）。
+    fn can_write(&self) -> bool {
+        self.sender.can_write()
     }
 
     /// 合成一段文本，返回完整 MP3 字节（跳过只有头的空音频帧）。
@@ -372,7 +482,7 @@ mod tests {
         cfg.voices
             .insert("zh".to_string(), "zh-CN-YunxiNeural".to_string());
         let mut warned = HashSet::new();
-        let voice = voice_for(&cfg, "zh", &mut warned, &|_| {});
+        let voice = voice_for(&cfg, "zh", &mut warned, &HashSet::new(), &|_| {});
         assert_eq!(voice, "zh-CN-YunxiNeural");
         assert!(warned.is_empty());
     }
@@ -385,7 +495,7 @@ mod tests {
         let mut warned = HashSet::new();
         let warnings = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let captured = warnings.clone();
-        let voice = voice_for(&cfg, "zh", &mut warned, &move |message| {
+        let voice = voice_for(&cfg, "zh", &mut warned, &HashSet::new(), &move |message| {
             captured.lock().unwrap().push(message);
         });
         assert_eq!(voice, edge_voices::default_voice("zh"));
@@ -396,8 +506,33 @@ mod tests {
     #[test]
     fn voice_for_uses_default_without_override() {
         let mut warned = HashSet::new();
-        let voice = voice_for(&config(), "ja", &mut warned, &|_| {});
+        let voice = voice_for(&config(), "ja", &mut warned, &HashSet::new(), &|_| {});
         assert_eq!(voice, "ja-JP-NanamiNeural");
+    }
+
+    #[test]
+    fn voice_for_skips_voice_already_rejected_by_service() {
+        let mut cfg = config();
+        cfg.voices
+            .insert("vi".to_string(), "vi-VN-NamMinhNeural".to_string());
+        let mut bad = HashSet::new();
+        bad.insert("vi:vi-VN-NamMinhNeural".to_string());
+        let mut warned = HashSet::new();
+        let voice = voice_for(&cfg, "vi", &mut warned, &bad, &|_| {});
+        assert_eq!(voice, "vi-VN-HoaiMyNeural");
+    }
+
+    #[test]
+    fn rate_limit_errors_are_detected() {
+        assert!(SynthContext::is_rate_limited(&anyhow::anyhow!(
+            "HTTP error: 429 Too Many Requests"
+        )));
+        assert!(SynthContext::is_rate_limited(&anyhow::anyhow!(
+            "Too Many Requests"
+        )));
+        assert!(!SynthContext::is_rate_limited(&anyhow::anyhow!(
+            "connection reset"
+        )));
     }
 
     #[test]

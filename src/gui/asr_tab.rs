@@ -13,6 +13,7 @@
 use eframe::egui;
 
 use crate::app::{BivoxApp, Tab};
+use crate::client::local_asr::missing_model_files;
 use crate::config::{AsrProvider, DEFAULT_ASR_MODEL, MAX_ASR_HOTWORDS, normalize_hotwords};
 use crate::gui::{theme, widgets};
 
@@ -72,8 +73,7 @@ fn show_provider(app: &mut BivoxApp, ui: &mut egui::Ui) {
     });
     ui.label(
         egui::RichText::new(
-            "百炼云端支持多语种与预编译热词，需要 API Key；本地模型随程序分发，\
-             不联网、不需要 API Key、不支持热词，只识别中文与英文。",
+            "默认百炼云端（多语种、需要 API Key）；本地模型离线、中英、不需要 Key。",
         )
         .weak(),
     );
@@ -88,15 +88,7 @@ fn show_local_model(app: &BivoxApp, ui: &mut egui::Ui) {
             .weak()
             .small(),
     );
-    let missing: Vec<&str> = [
-        "tokens.txt",
-        "encoder.int8.onnx",
-        "decoder.onnx",
-        "joiner.int8.onnx",
-    ]
-    .into_iter()
-    .filter(|name| !dir.join(name).exists())
-    .collect();
+    let missing = missing_model_files(&dir);
     if missing.is_empty() {
         ui.colored_label(theme::GREEN, "模型文件就绪");
     } else {

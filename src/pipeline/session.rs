@@ -602,11 +602,16 @@ pub async fn run(
                     let repaint = repaint.clone();
                     let running = handle.running.clone();
                     let user_stopped = handle.stop_requested.clone();
-                    tasks.push(tokio::spawn(async move {
-                        let warn_events = events.clone();
-                        let warn_repaint = repaint.clone();
-                        let result = tokio::task::spawn_blocking(move || {
-                            edge_tts::run_duplex(
+                    // Edge 客户端是阻塞 WebSocket；用独立 OS 线程而不是
+                    // spawn_blocking：停止时若 socket 半开，阻塞读可能很久不返回，
+                    // tokio runtime 关闭会等 blocking 任务，导致关窗卡死。
+                    // OS 线程由进程退出兜底，正常停止则靠通道关闭/`running` 退出。
+                    let spawn = std::thread::Builder::new()
+                        .name("edge-tts".to_string())
+                        .spawn(move || {
+                            let warn_events = events.clone();
+                            let warn_repaint = repaint.clone();
+                            let result = edge_tts::run_duplex(
                                 edge_config,
                                 rx,
                                 tts_playback,
@@ -618,23 +623,23 @@ pub async fn run(
                                     });
                                     warn_repaint.request_repaint();
                                 },
-                            )
-                        })
-                        .await;
-                        if user_stopped.load(Ordering::SeqCst) {
-                            return;
-                        }
-                        let detail = match result {
-                            Ok(Ok(())) => return,
-                            Ok(Err(err)) => format!("{err:#}"),
-                            Err(err) => format!("Edge TTS 任务异常: {err}"),
-                        };
-                        let _ = events.send(PipelineEvent::Error {
-                            context: "语音合成服务异常".to_string(),
-                            detail,
+                            );
+                            if user_stopped.load(Ordering::SeqCst) {
+                                return;
+                            }
+                            let detail = match result {
+                                Ok(()) => return,
+                                Err(err) => format!("{err:#}"),
+                            };
+                            let _ = events.send(PipelineEvent::Error {
+                                context: "语音合成服务异常".to_string(),
+                                detail,
+                            });
+                            repaint.request_repaint();
                         });
-                        repaint.request_repaint();
-                    }));
+                    if let Err(err) = spawn {
+                        log::error!("启动 Edge TTS 线程失败：{err}");
+                    }
                 }
             }
             Some(tx)

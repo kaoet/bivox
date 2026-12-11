@@ -162,9 +162,9 @@ impl Default for ApiConfig {
 #[serde(rename_all = "lowercase")]
 pub enum AsrProvider {
     /// 百炼云端实时识别：多语种、支持预编译热词，需要 API Key。
+    #[default]
     Bailian,
     /// 本地 X-ASR 模型：中英双语、离线、不支持热词。
-    #[default]
     Local,
 }
 
@@ -184,7 +184,7 @@ impl AsrProvider {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct AsrConfig {
-    /// 识别引擎：`local`（默认，本地模型）或 `bailian`（百炼云端）。
+    /// 识别引擎：`bailian`（默认，百炼云端）或 `local`（本地模型）。
     pub provider: AsrProvider,
 
     /// 百炼云端模型 ID；必须非空。我方与对方线路共用。
@@ -204,7 +204,7 @@ pub struct AsrConfig {
 impl Default for AsrConfig {
     fn default() -> Self {
         Self {
-            provider: AsrProvider::Local,
+            provider: AsrProvider::Bailian,
             model: DEFAULT_ASR_MODEL.to_string(),
             hotwords: Vec::new(),
         }
@@ -667,6 +667,36 @@ impl Default for ChunkingConfig {
     }
 }
 
+/// 当前配置中需要百炼 API Key 的功能集合。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct KeyFeatures {
+    pub cloud_asr: bool,
+    pub cloud_translate: bool,
+    pub tts: bool,
+}
+
+impl KeyFeatures {
+    /// 是否有任意一项需要 Key。
+    pub fn any(self) -> bool {
+        self.cloud_asr || self.cloud_translate || self.tts
+    }
+
+    /// 引导窗口里逐条展示的功能名。
+    pub fn labels(self) -> Vec<&'static str> {
+        let mut labels = Vec::new();
+        if self.cloud_asr {
+            labels.push("百炼云端识别");
+        }
+        if self.cloud_translate {
+            labels.push("百炼云端翻译");
+        }
+        if self.tts {
+            labels.push("百炼云端语音合成");
+        }
+        labels
+    }
+}
+
 impl AppConfig {
     /// 从指定路径加载配置。
     ///
@@ -925,15 +955,22 @@ impl AppConfig {
         self.resolve_path(Path::new(LOCAL_ASR_MODEL_DIR))
     }
 
+    /// 当前配置中需要百炼 API Key 的功能。
+    pub fn required_key_features(&self) -> KeyFeatures {
+        KeyFeatures {
+            cloud_asr: self.asr.provider == AsrProvider::Bailian,
+            cloud_translate: self.translate.provider == TranslateProvider::Bailian
+                && (self.local.translate || self.others.translate),
+            tts: self.tts.provider == TtsProvider::Bailian && self.local.tts,
+        }
+    }
+
     /// 当前配置是否需要百炼 API Key。
     ///
-    /// 本地识别 + Edge 翻译 + 关闭 TTS 时不需要；云端识别、百炼翻译、TTS 与音色复刻
+    /// 本地识别 + Edge 翻译 + Edge TTS 时不需要；云端识别、百炼翻译、百炼 TTS
     /// 都要访问百炼。
     pub fn requires_api_key(&self) -> bool {
-        self.asr.provider == AsrProvider::Bailian
-            || (self.translate.provider == TranslateProvider::Bailian
-                && (self.local.translate || self.others.translate))
-            || (self.tts.provider == TtsProvider::Bailian && self.local.tts)
+        self.required_key_features().any()
     }
 
     /// 合成音频的采样率：百炼 22050 Hz，Edge 朗读 24 kHz。
@@ -1341,8 +1378,8 @@ mod tests {
         assert_eq!(config.asr.model, DEFAULT_ASR_MODEL);
         assert_eq!(
             config.asr.provider,
-            AsrProvider::Local,
-            "默认使用本地识别，不需要 API Key"
+            AsrProvider::Bailian,
+            "默认使用百炼云端识别，需要 API Key"
         );
         assert_eq!(config.local.languages, vec!["zh".to_string()]);
         assert!(config.local.mic, "默认采集麦克风");
@@ -1509,13 +1546,28 @@ words = 10
         .unwrap();
         assert_eq!(cloud.asr.provider, AsrProvider::Bailian);
         let out = cloud.to_toml_string().unwrap();
-        assert!(out.contains("provider = \"bailian\""), "{out}");
-
-        // 默认（local）不落盘
-        let local = AppConfig::from_toml_str("[api]\nkey = \"sk-test\"\n").unwrap();
         assert!(
-            !local.to_toml_string().unwrap().contains("provider"),
-            "默认值不应写回"
+            !out.contains("provider = \"bailian\""),
+            "默认云端引擎不应写回: {out}"
+        );
+
+        // 默认（bailian）不落盘
+        let default = AppConfig::from_toml_str("[api]\nkey = \"sk-test\"\n").unwrap();
+        assert_eq!(default.asr.provider, AsrProvider::Bailian);
+        let out = default.to_toml_string().unwrap();
+        assert!(!out.contains("provider"), "默认值不应写回: {out}");
+
+        // 显式 local 必须落盘
+        let local =
+            AppConfig::from_toml_str("[api]\nkey = \"sk-test\"\n[asr]\nprovider = \"local\"\n")
+                .unwrap();
+        assert_eq!(local.asr.provider, AsrProvider::Local);
+        assert!(
+            local
+                .to_toml_string()
+                .unwrap()
+                .contains("provider = \"local\""),
+            "本地引擎应写回"
         );
 
         let err =
@@ -1581,10 +1633,38 @@ words = 10
     }
 
     #[test]
+    fn required_key_features_track_three_providers() {
+        let mut config = AppConfig::default();
+        let features = config.required_key_features();
+        assert!(features.cloud_asr, "默认云端识别");
+        assert!(features.tts, "默认百炼 TTS");
+        assert!(!features.cloud_translate, "默认关闭翻译");
+        assert!(features.any());
+        assert_eq!(features.labels(), vec!["百炼云端识别", "百炼云端语音合成"]);
+
+        config.asr.provider = AsrProvider::Local;
+        config.tts.provider = TtsProvider::Edge;
+        config.translate.provider = TranslateProvider::Edge;
+        config.local.translate = true;
+        let features = config.required_key_features();
+        assert!(!features.any(), "本地识别 + 双 Edge 不需要 Key");
+        assert!(!config.requires_api_key());
+        assert!(features.labels().is_empty());
+
+        config.translate.provider = TranslateProvider::Bailian;
+        let features = config.required_key_features();
+        assert!(features.cloud_translate);
+        assert!(!features.cloud_asr);
+        assert!(!features.tts);
+        assert_eq!(features.labels(), vec!["百炼云端翻译"]);
+    }
+
+    #[test]
     fn api_key_is_required_only_for_cloud_translate_or_tts() {
         let mut config = AppConfig::default();
-        assert!(config.requires_api_key(), "默认开启 TTS，需要 Key");
+        assert!(config.requires_api_key(), "默认云端识别/开启 TTS，需要 Key");
 
+        config.asr.provider = AsrProvider::Local;
         config.local.tts = false;
         assert!(!config.requires_api_key(), "纯本地识别不需要 Key");
 
@@ -1952,6 +2032,9 @@ retention_secs = 12
         let text = r#"
 [api]
 key = "sk-test"
+
+[asr]
+provider = "local"
 
 [tts]
 provider = "edge"

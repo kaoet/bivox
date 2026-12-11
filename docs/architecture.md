@@ -19,7 +19,7 @@ Bivox 是一个 Windows 10/11 x64 桌面应用：采集麦克风音频，实时�
 - 翻译模式（`[self] translate`，D25）：ASR/打字文本先经 `qwen-mt-flash` 翻译成目标语言，再用目标语言音色合成，字幕以「译文 + 原文」双语呈现（M2，D26；独立 GUI 翻译页是 M3）；
 - VRChat OSC 聊天框（`[vrchat.osc]`，D33/D42）：会话事件额外喂给独立后台任务，按固定 1 秒文本间隔、typing 跳变、可配置的历史句窗口（默认保留最近 30 秒）更新本机 `127.0.0.1:9000` 的 ChatBox；
 - 他人线路（`[others]`，D36/D40）：独立 tokio 任务用进程环回采集 VRChat 的音频 → 第二条 ASR，文本只进时间线上屏（不发 OSC、不做 TTS）；进程不可达时按退避自动重连，不影响会话；
-- 没有本地语音模型，运行必须联网并配置 API Key。
+- 识别默认百炼云端；本地 X-ASR 模型随包分发，可离线识别中英、不需要 API Key（免费模式依赖它）。
 
 ### 数据流
 
@@ -194,7 +194,7 @@ main()
 - 路径与运行时：`paths`、`runtime`、`egui_ctx`；
 - 会话：`state: SessionState`、`session: Option<PipelineSessionHandle>`、`events_rx`、`running_config_signature`、`restart_pending`；
 - VRChat：`chatbox: ChatboxService`（后台 OSC 任务句柄；不参与配置指纹）；
-- 配置：`config: AppConfig`（启动时已校验，始终有效）、`config_reload_error`、`api_key_notice`、设备列表 `input_devices` / `output_devices`；
+- 配置：`config: AppConfig`（启动时已校验，始终有效）、`config_reload_error`、无 Key 引导状态 `key_guide`、设备列表 `input_devices` / `output_devices`；
 - 页签草稿：`drafts: Drafts`（`src/app/drafts.rs`）——每页一个结构化草稿（`settings` / `asr` / `tts` / `local` / `others` + `translate_model` / `vrchat_process`），各自带 `from_config`（从配置生成）、`is_dirty`（与配置比较）、`apply_to`（写回配置）。逐字段的 `sync_*` / `*_dirty` 不再散在 `BivoxApp` 上；
 - 页签错误：`errors: BTreeMap<Tab, String>`（页内红字，`error_for(tab)` 取用）与 `config_write_error`（不归属任何页签的写回失败，走顶部横幅）；
 - 打字输入：`typed_input`（输入框内容）、`typed_input_error`（行内错误）；提交通过 `PipelineSessionHandle::speak_typed` 走命令通道；
@@ -202,7 +202,7 @@ main()
 - 展示：`timeline`、`log`、顶栏两条电平的平滑值 `mic_level` / `others_level`（`audio::meter::MeterSmoother`）、其余横幅字段（`startup_error` / `config_reload_error` / `pipeline_warning` / `pipeline_error` / `crash`，绘制在 `gui/banners.rs`）；
 - 生命周期：`closing`。
 
-`[api] key = None` 不算配置无效：GUI 正常打开；点「开始」时跳转设置页并显示 `api_key_notice`。真正非法的配置在启动阶段就弹窗退出，不会进入 `BivoxApp`。
+`[api] key = None` 不算配置无效：GUI 正常打开；点「开始」时弹出无 Key 引导（可一键免费模式，或去设置页填写）。真正非法的配置在启动阶段就弹窗退出，不会进入 `BivoxApp`。
 
 ### 3.3 主循环
 
@@ -567,7 +567,7 @@ TTS 返回的 22050Hz PCM16 进入 `AudioPlaybackHandle` 的队列；输出设�
 | 音频 | 输入/输出设备 | 设备下拉保存完整设备名，改动后立即写回并重载（可能触发 D20 热重启）；「刷新设备」「恢复系统默认」；配置值不在设备列表时橙色警告 |
 | 自己 | 我方线路 | `[self]` 的麦克风开关、语言列表、翻译开关与目标语言、合成开关；麦克风开关切换即写回并启停线路（D43），其余字段 Tab 级保存/放弃更改（D38）；运行中保存其余字段触发 D20 热重启 |
 | 他人 | 他人线路 | `[others]` 的侦听开关、语言列表、翻译开关与目标语言；侦听开关切换即写回并启停线路（D43），其余字段 Tab 级保存/放弃更改（D38）；音源在「VRChat」页设置 |
-| 语音识别 | 共用的识别引擎 + 云端模型 + 预编译热词 | 引擎二选一（本地模型 / 百炼云端）；本地档显示模型目录与文件是否齐备（`models/x-asr/`，不可编辑）；云端档显示模型输入框（可恢复默认）与热词多行文本框（一行一个，权重固定 50 超级热词、最多 50 条）；Tab 级保存/放弃更改（一次保存引擎/模型/热词，D32/D38）；运行中保存触发 D20 热重启；热词在下一次会话启动时自动同步到百炼（D31） |
+| 语音识别 | 共用的识别引擎 + 云端模型 + 预编译热词 | 引擎二选一（默认百炼云端 / 本地模型）；本地档显示模型目录与文件是否齐备（`models/x-asr/`，不可编辑）；云端档显示模型输入框（可恢复默认）与热词多行文本框（一行一个，权重固定 50 超级热词、最多 50 条）；Tab 级保存/放弃更改（一次保存引擎/模型/热词，D32/D38）；运行中保存触发 D20 热重启；热词在下一次会话启动时自动同步到百炼（D31） |
 | 语音合成 | 合成模型 + 当前音色 + 中文方言 + 自定义音色编辑器 | 顶部合成模型输入框（可恢复默认），Radio 现有/自定义音色 + 中文方言下拉（选项来自 `CHINESE_DIALECTS`）；Tab 级保存/放弃更改；左侧列表、右侧详情（显示名、键名、样本增删/拖拽排序、语言下拉、`rfd` 选音频、每个样本的语速滑条与「重置」）。页面拆为 `tts_tab.rs`（外壳/模型/方言/列表编排）+ `tts_current_voice.rs` + `tts_voice_editor.rs` |
 | 翻译 | 共用的翻译设置 | 粒度二选一 + 显示原文开关 + 翻译模型输入/应用（D25/D26/D38）；`show_source` 只影响渲染、不重启，粒度变化触发 D20 热重启 |
 | VRChat | 采集进程 + OSC 聊天框 | `[vrchat] process` 文本框 + 「应用」（D36/D38：进指纹，运行中应用会重启会话）；OSC 启用开关、发送端口（1–65535）、三种显示模式、发送测试消息（D33；改值即保存、不重启）；测试消息立即发送、不走 1 秒文本节流 |

@@ -28,6 +28,15 @@ const MODEL_FILES: [&str; 4] = [
     "joiner.int8.onnx",
 ];
 
+/// 返回模型目录里缺少的必需文件；空表示就绪。
+pub fn missing_model_files(model_dir: &Path) -> Vec<&'static str> {
+    MODEL_FILES
+        .iter()
+        .copied()
+        .filter(|name| !model_dir.join(name).is_file())
+        .collect()
+}
+
 const SAMPLE_RATE: i32 = 16_000;
 /// ONNX Runtime 线程数（M1 实测 2 线程：RTF 约 0.07）。
 const NUM_THREADS: i32 = 2;
@@ -44,11 +53,7 @@ pub struct LocalAsrEngine {
 impl LocalAsrEngine {
     /// 校验模型文件并创建 recognizer（阻塞，约 5 秒）。
     pub fn load(model_dir: &Path) -> Result<Self> {
-        let missing: Vec<&str> = MODEL_FILES
-            .iter()
-            .copied()
-            .filter(|name| !model_dir.join(name).is_file())
-            .collect();
+        let missing = missing_model_files(model_dir);
         if !missing.is_empty() {
             bail!(
                 "本地识别模型目录 {} 缺少文件：{}",

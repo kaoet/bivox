@@ -7,7 +7,7 @@
 use eframe::egui;
 
 use crate::app::{BivoxApp, Tab};
-use crate::gui::{theme, widgets};
+use crate::gui::widgets;
 
 pub fn show(app: &mut BivoxApp, ui: &mut egui::Ui) {
     egui::ScrollArea::vertical()
@@ -22,9 +22,6 @@ pub fn show(app: &mut BivoxApp, ui: &mut egui::Ui) {
                 app.reset_settings_tab();
             }
             widgets::error_line(ui, app.error_for(Tab::Settings));
-            if let Some(notice) = &app.api_key_notice {
-                ui.colored_label(theme::AMBER, notice);
-            }
             ui.label(
                 egui::RichText::new(
                     "只支持便携模式：配置、音色缓存、日志都放在程序（exe）所在目录，\

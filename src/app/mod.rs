@@ -13,7 +13,7 @@ use tokio::sync::mpsc;
 use crate::audio::device::AudioDeviceManager;
 use crate::audio::meter::MeterSmoother;
 use crate::config::{
-    AppConfig, AsrProvider, CUSTOM_VOICE_PREFIX, DEFAULT_VOICE, TranslateGranularity,
+    AppConfig, AsrProvider, CUSTOM_VOICE_PREFIX, DEFAULT_VOICE, KeyFeatures, TranslateGranularity,
     TranslateProvider, TtsProvider, VrchatDisplay,
 };
 use crate::config_edit;
@@ -31,6 +31,12 @@ pub const WINDOW_TITLE: &str = "Bivox — 超低延迟 VRChat 语音识别、翻
 
 pub use drafts::Drafts;
 use drafts::{AsrDraft, LocalDraft, OthersDraft, SettingsDraft, TtsDraft};
+
+/// 无 Key 点「开始」时弹出的引导窗口状态。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeyGuide {
+    pub features: KeyFeatures,
+}
 
 /// 语音合成页顶部「当前音色」的选择方式。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -121,8 +127,8 @@ pub struct BivoxApp {
     /// 只是界面选中态，不是配置草稿，所以不放进 [`Drafts`]。按行号而不是键名记录，
     /// 因为编辑键名时可能暂时与其它草稿重名。
     pub selected_voice: Option<usize>,
-    /// 启动实时会话时发现未配置 API Key 的提示（设置页顶部显示）。
-    pub api_key_notice: Option<String>,
+    /// 无 Key 点「开始」时弹出的引导窗口；`None` = 未显示。
+    pub key_guide: Option<KeyGuide>,
     /// 实时页底部「打字输入」的输入框内容。
     pub typed_input: String,
     /// 打字输入的行内错误（超长、会话未开始等）。
@@ -194,7 +200,7 @@ impl BivoxApp {
             config,
             drafts: Drafts::default(),
             selected_voice: None,
-            api_key_notice: None,
+            key_guide: None,
             typed_input: String::new(),
             typed_input_error: None,
             input_devices: Vec::new(),
@@ -260,8 +266,14 @@ impl BivoxApp {
             unique.then(|| key.clone())
         });
         self.config = config;
-        if self.config.api.key.is_some() {
-            self.api_key_notice = None;
+        if self
+            .config
+            .api
+            .key
+            .as_deref()
+            .is_some_and(|key| !key.trim().is_empty())
+        {
+            self.key_guide = None;
         }
         self.sync_from_config();
         self.selected_voice = match selected_key {
@@ -542,11 +554,7 @@ impl BivoxApp {
             settings.apply_to(config);
             Ok(())
         });
-        let saved = result.is_ok();
         self.finish_config_write(result, "已保存设置");
-        if saved {
-            self.api_key_notice = None;
-        }
     }
 
     /// 放弃设置页的整页改动。
@@ -829,6 +837,60 @@ impl BivoxApp {
             .set_translation(Speaker::Others, self.config.others.translate);
     }
 
+    /// 本地识别模型缺少的必需文件；空表示免费模式可用。
+    pub fn local_model_missing(&self) -> Vec<&'static str> {
+        crate::client::local_asr::missing_model_files(&self.config.local_asr_model_dir())
+    }
+
+    /// 免费模式会改动的配置项（只列与当前值不同的）。
+    pub fn free_mode_changes(&self) -> Vec<&'static str> {
+        let mut changes = Vec::new();
+        if self.config.asr.provider != AsrProvider::Local {
+            changes.push("语音识别 → 本地模型");
+        }
+        if self.config.translate.provider != TranslateProvider::Edge {
+            changes.push("翻译 → 免费在线（Edge 翻译）");
+        }
+        if self.config.tts.provider != TtsProvider::Edge {
+            changes.push("语音合成 → 免费在线（Edge 朗读）");
+        }
+        changes
+    }
+
+    /// 应用免费模式：本地识别 + Edge 翻译 + Edge TTS，只写配置、不自动开始。
+    pub fn apply_free_mode(&mut self) {
+        if !self.local_model_missing().is_empty() {
+            self.config_write_error = Some("本地模型缺失，无法切换到免费模式".to_string());
+            warn!("本地模型缺失，免费模式未生效");
+            return;
+        }
+        let result = self.write_config(|config| {
+            if config.asr.provider != AsrProvider::Local {
+                config.asr.provider = AsrProvider::Local;
+            }
+            if config.translate.provider != TranslateProvider::Edge {
+                config.translate.provider = TranslateProvider::Edge;
+            }
+            if config.tts.provider != TtsProvider::Edge {
+                config.tts.provider = TtsProvider::Edge;
+            }
+            Ok(())
+        });
+        match result {
+            Ok(config) => {
+                self.apply_config(config);
+                self.key_guide = None;
+                self.tab = Tab::Realtime;
+                info!("已切换到免费模式（{}）", self.paths.config_file.display());
+            }
+            Err(err) => {
+                let message = format!("{err:#}");
+                self.config_write_error = Some(format!("切换免费模式失败：{message}"));
+                warn!("切换免费模式失败：{message}");
+            }
+        }
+    }
+
     /// 「开始」：先建事件通道，再把会话丢到 tokio runtime 里跑。
     pub fn start_session(&mut self, ctx: egui::Context) {
         if self.session.is_some() {
@@ -838,19 +900,12 @@ impl BivoxApp {
         if self.config.requires_api_key()
             && self.config.api.key.as_deref().is_none_or(str::is_empty)
         {
-            self.tab = Tab::Settings;
-            self.api_key_notice = Some(
-                if self.config.asr.provider == AsrProvider::Bailian {
-                    "百炼云端识别需要 API Key；也可以把「语音识别」页的引擎切到本地模型。"
-                } else {
-                    "已启用翻译或语音合成，它们需要百炼 API Key；关闭后可以只用本地识别。"
-                }
-                .to_string(),
-            );
-            info!("当前功能需要 API Key，已跳转到设置页");
+            self.key_guide = Some(KeyGuide {
+                features: self.config.required_key_features(),
+            });
             return;
         }
-        self.api_key_notice = None;
+        self.key_guide = None;
         let config = self.config.clone();
 
         let (tx, rx) = mpsc::unbounded_channel();
@@ -1206,6 +1261,7 @@ impl eframe::App for BivoxApp {
             self.log_expanded = !self.log_expanded;
         }
         egui::CentralPanel::default().show(ui, |ui| self.central(ui));
+        gui::key_guide::show(self, &ctx);
     }
 }
 
@@ -1726,7 +1782,7 @@ hotwords = ["原神"]
         // 切换识别引擎会改变会话行为，必须计入指纹（D20）。
         let base = crate::config::AppConfig::from_toml_str("[api]\nkey = \"sk-test\"\n").unwrap();
         let changed = crate::config::AppConfig::from_toml_str(
-            "[api]\nkey = \"sk-test\"\n[asr]\nprovider = \"bailian\"\n",
+            "[api]\nkey = \"sk-test\"\n[asr]\nprovider = \"local\"\n",
         )
         .unwrap();
 

@@ -8,6 +8,7 @@ pub mod audio_tab;
 pub mod banners;
 pub mod bubble;
 pub mod drag_reorder;
+pub mod key_guide;
 pub mod language_list;
 pub mod log_panel;
 pub mod meter;
