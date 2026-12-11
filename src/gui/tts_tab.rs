@@ -19,9 +19,10 @@ use std::collections::HashSet;
 use eframe::egui;
 
 use crate::app::{BivoxApp, Tab};
-use crate::config::{DEFAULT_SAMPLE_RATE, DEFAULT_TTS_MODEL};
+use crate::client::edge_voices;
+use crate::config::{DEFAULT_SAMPLE_RATE, DEFAULT_TTS_MODEL, TtsProvider};
 use crate::gui::{tts_current_voice, tts_voice_editor, widgets};
-use crate::language::CLONING_LANGUAGES;
+use crate::language::{CLONING_LANGUAGES, language_display_name};
 use crate::voice::editor::{SampleDraft, VoiceDraft};
 
 pub fn show(app: &mut BivoxApp, ui: &mut egui::Ui) {
@@ -42,6 +43,26 @@ pub fn show(app: &mut BivoxApp, ui: &mut egui::Ui) {
         .weak(),
     );
     ui.add_space(6.0);
+
+    ui.horizontal(|ui| {
+        ui.label(egui::RichText::new("合成引擎").strong());
+        ui.radio_value(
+            &mut app.drafts.tts.provider,
+            TtsProvider::Bailian,
+            "百炼云端（需要 API Key）",
+        );
+        ui.radio_value(
+            &mut app.drafts.tts.provider,
+            TtsProvider::Edge,
+            "Edge 朗读（无需 API Key）",
+        );
+    });
+    ui.add_space(6.0);
+
+    if app.drafts.tts.provider == TtsProvider::Edge {
+        show_edge_voices(app, ui);
+        return;
+    }
 
     ui.horizontal(|ui| {
         ui.label("合成模型");
@@ -265,6 +286,98 @@ pub fn show(app: &mut BivoxApp, ui: &mut egui::Ui) {
                 .first()
                 .map(|draft| draft.key.clone())
                 .unwrap_or_default();
+        }
+    }
+}
+
+/// Edge 音色行：标签固定宽度右对齐，下拉框左对齐。
+const EDGE_LABEL_WIDTH: f32 = 110.0;
+const EDGE_COMBO_WIDTH: f32 = 300.0;
+
+/// Edge 档：按语言选择音色（30 种语言，两栏显示，候选取该语言前缀）。
+fn show_edge_voices(app: &mut BivoxApp, ui: &mut egui::Ui) {
+    ui.label(
+        egui::RichText::new(
+            "使用微软 Edge 朗读接口，不需要账号或 API Key；不支持自定义复刻音色与方言；\
+             接口非官方，可能随时失效；合成文本会发送到微软。",
+        )
+        .weak(),
+    );
+    ui.label(egui::RichText::new("每个语言可单独指定音色；未指定的语言使用默认音色。").weak());
+    ui.add_space(4.0);
+
+    let all = edge_voices::current();
+    egui::ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .id_salt("edge_voice_list")
+        .show(ui, |ui| {
+            // 用 egui 的两栏布局平均分配窗口宽度；左右各 15 种语言。
+            let half = edge_voices::LANGUAGES.len().div_ceil(2);
+            ui.columns(2, |columns| {
+                for (index, &language) in edge_voices::LANGUAGES.iter().enumerate() {
+                    let column = &mut columns[if index < half { 0 } else { 1 }];
+                    edge_voice_row(column, app, &all, language);
+                }
+            });
+        });
+}
+
+fn edge_voice_row(
+    ui: &mut egui::Ui,
+    app: &mut BivoxApp,
+    all: &[edge_voices::EdgeVoice],
+    language: &'static str,
+) {
+    let default = edge_voices::default_voice(language);
+    let selected = app.drafts.tts.edge_voices.get(language).cloned();
+    let mut choice = selected.clone();
+    let label_text = format!("{}（{}）", language_display_name(language), language);
+
+    ui.horizontal(|ui| {
+        ui.allocate_ui_with_layout(
+            egui::vec2(EDGE_LABEL_WIDTH, 22.0),
+            egui::Layout::right_to_left(egui::Align::Center),
+            |ui| {
+                ui.label(label_text);
+            },
+        );
+
+        let selected_text = match &selected {
+            Some(voice) => voice.clone(),
+            None => format!("默认（{default}）"),
+        };
+        egui::ComboBox::from_id_salt(("edge_voice", language))
+            .selected_text(selected_text)
+            .width(EDGE_COMBO_WIDTH)
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut choice, None, format!("默认（{default}）"));
+                let mut candidates: Vec<&edge_voices::EdgeVoice> = all
+                    .iter()
+                    .filter(|voice| edge_voices::locale_matches(language, &voice.locale))
+                    .collect();
+                candidates
+                    .sort_by(|a, b| (&a.locale, &a.short_name).cmp(&(&b.locale, &b.short_name)));
+                for voice in candidates {
+                    ui.selectable_value(
+                        &mut choice,
+                        Some(voice.short_name.clone()),
+                        &voice.short_name,
+                    );
+                }
+            });
+    });
+
+    if choice != selected {
+        match choice {
+            Some(voice) => {
+                app.drafts
+                    .tts
+                    .edge_voices
+                    .insert(language.to_string(), voice);
+            }
+            None => {
+                app.drafts.tts.edge_voices.remove(language);
+            }
         }
     }
 }

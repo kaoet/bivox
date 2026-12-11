@@ -9,10 +9,11 @@
 //! - 语音合成页「当前音色」的两个输入框是**粘性**的：跟随配置只改变选中的一侧，
 //!   另一侧保留用户上次输入的文本（D22），因此脏状态只看选中的那一侧。
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use crate::config::{
-    AppConfig, AsrProvider, CUSTOM_VOICE_PREFIX, DEFAULT_VOICE, normalize_hotwords,
+    AppConfig, AsrProvider, CUSTOM_VOICE_PREFIX, DEFAULT_VOICE, TtsProvider, normalize_hotwords,
     normalize_languages, normalize_target,
 };
 use crate::voice::editor::{self, VoiceDraft};
@@ -137,8 +138,11 @@ impl AsrDraft {
 /// `[tts]`（语音合成页）：合成模型、中文方言、自定义音色草稿、当前音色选择。
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct TtsDraft {
+    pub provider: TtsProvider,
     pub model: String,
     pub dialect: String,
+    /// `[tts.edge_voices]`：语言 → Edge 音色。
+    pub edge_voices: BTreeMap<String, String>,
     /// 自定义音色草稿（保存前只改这里）。
     pub drafts: Vec<VoiceDraft>,
     /// 「当前音色」选择方式。
@@ -152,8 +156,10 @@ pub struct TtsDraft {
 impl TtsDraft {
     pub(super) fn from_config(config: &AppConfig, previous: &Self) -> Self {
         let mut draft = Self {
+            provider: config.tts.provider,
             model: config.tts.model.clone(),
             dialect: config.tts.dialect.clone(),
+            edge_voices: config.tts.edge_voices.clone(),
             drafts: editor::drafts_from_config(config),
             mode: previous.mode,
             input: previous.input.clone(),
@@ -220,7 +226,9 @@ impl TtsDraft {
     }
 
     pub fn is_dirty(&self, config: &AppConfig) -> bool {
-        self.model_dirty(config)
+        self.provider != config.tts.provider
+            || self.edge_voices != config.tts.edge_voices
+            || self.model_dirty(config)
             || self.dialect_dirty(config)
             || self.voices_dirty(config)
             || self.selection_dirty(config)
@@ -373,6 +381,30 @@ model = "mt-test"
         assert_eq!(target.others.target, config.others.target);
         assert_eq!(target.chunking.words, config.chunking.words);
         assert_eq!(target.translate.model, config.translate.model);
+    }
+
+    #[test]
+    fn tts_edge_provider_and_voice_map_affect_dirty_state() {
+        let config = AppConfig::from_toml_str(
+            "[api]\nkey = \"sk-test\"\n[tts]\nprovider = \"edge\"\n\
+             [tts.edge_voices]\nzh = \"zh-CN-YunxiNeural\"\n",
+        )
+        .unwrap();
+        let drafts = Drafts::from_config(&config, &Drafts::default());
+        assert!(!drafts.tts.is_dirty(&config));
+        assert_eq!(drafts.tts.provider, config.tts.provider);
+        assert_eq!(drafts.tts.edge_voices, config.tts.edge_voices);
+
+        let mut changed_voice = drafts.clone();
+        changed_voice
+            .tts
+            .edge_voices
+            .insert("zh".to_string(), "zh-HK-HiuGaaiNeural".to_string());
+        assert!(changed_voice.tts.is_dirty(&config));
+
+        let mut changed_provider = drafts.clone();
+        changed_provider.tts.provider = crate::config::TtsProvider::Bailian;
+        assert!(changed_provider.tts.is_dirty(&config));
     }
 
     #[test]

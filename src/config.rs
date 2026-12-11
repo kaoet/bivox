@@ -6,7 +6,7 @@
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use toml::{Table, Value};
 
@@ -215,18 +215,27 @@ impl Default for AsrConfig {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct TtsConfig {
-    /// 合成模型 ID；必须非空，与音色/复刻缓存绑定。
+    /// 合成引擎：`bailian`（默认，百炼）或 `edge`（微软 Edge 朗读，无需 Key）。
+    pub provider: TtsProvider,
+
+    /// 合成模型 ID；`provider = "bailian"` 时必须非空，与音色/复刻缓存绑定。
     pub model: String,
 
     /// 当前音色：系统音色名、复刻 voice_id，或 `custom:<配置名>`。
     ///
-    /// `custom:` 引用必须存在于 `custom_voices`；不能为空。
+    /// 只在 `provider = "bailian"` 时使用；`custom:` 引用必须存在于 `custom_voices`。
     pub voice: String,
 
     /// 中文方言，取值必须是 [`language::CHINESE_DIALECTS`] 中的官方名称。
     ///
-    /// 只对判定为中文的句子生效；普通话不附加方言指令（D29）。
+    /// 只在 `provider = "bailian"` 时生效；普通话不附加方言指令（D29）。
     pub dialect: String,
+
+    /// `[tts.edge_voices]`：按语言覆盖 Edge 音色（键 = ASR 语言代码，值 = ShortName）。
+    ///
+    /// 只在 `provider = "edge"` 时生效；未写的语言用默认音色映射。
+    /// 用 `BTreeMap` 保证写回顺序可复现。
+    pub edge_voices: BTreeMap<String, String>,
 
     /// 自定义（复刻）音色表；键名用于 `voice = "custom:<键名>"`。
     ///
@@ -239,9 +248,11 @@ pub struct TtsConfig {
 impl Default for TtsConfig {
     fn default() -> Self {
         Self {
+            provider: TtsProvider::Bailian,
             model: DEFAULT_TTS_MODEL.to_string(),
             voice: DEFAULT_VOICE.to_string(),
             dialect: language::DEFAULT_CHINESE_DIALECT.to_string(),
+            edge_voices: BTreeMap::new(),
             custom_voices: HashMap::new(),
         }
     }
@@ -299,6 +310,27 @@ pub enum TranslateProvider {
 }
 
 impl TranslateProvider {
+    /// 配置/日志里的稳定写法。
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Bailian => "bailian",
+            Self::Edge => "edge",
+        }
+    }
+}
+
+/// `[tts] provider`：语音合成引擎。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum TtsProvider {
+    /// 百炼 `qwen-audio-tts`：需要 API Key，支持复刻音色与方言。
+    #[default]
+    Bailian,
+    /// 微软 Edge 朗读：不需要 API Key，固定音色表。
+    Edge,
+}
+
+impl TtsProvider {
     /// 配置/日志里的稳定写法。
     pub fn label(self) -> &'static str {
         match self {
@@ -681,6 +713,16 @@ impl AppConfig {
         self.tts.model = self.tts.model.trim().to_string();
         self.tts.voice = self.tts.voice.trim().to_string();
         self.tts.dialect = self.tts.dialect.trim().to_string();
+        self.tts.edge_voices = std::mem::take(&mut self.tts.edge_voices)
+            .into_iter()
+            .map(|(language, voice)| {
+                (
+                    language::canonical_language(language.trim().to_lowercase().as_str())
+                        .to_string(),
+                    voice.trim().to_string(),
+                )
+            })
+            .collect();
         normalize_languages(&mut self.local.languages);
         normalize_target(&mut self.local.target);
         normalize_languages(&mut self.others.languages);
@@ -720,29 +762,56 @@ impl AppConfig {
             self.others.translate,
             "[others] target",
         )?;
-        if self.tts.model.is_empty() {
-            bail!("配置项 [tts] model 不能为空");
-        }
-        if self.tts.voice.is_empty() {
-            bail!("配置项 [tts] voice 不能为空");
-        }
-        if !language::is_chinese_dialect(&self.tts.dialect) {
-            bail!(
-                "配置项 [tts] dialect {:?} 不受支持；可用值: {:?}",
-                self.tts.dialect,
-                language::CHINESE_DIALECTS
-            );
+        match self.tts.provider {
+            TtsProvider::Bailian => {
+                if self.tts.model.is_empty() {
+                    bail!("配置项 [tts] model 不能为空");
+                }
+                if self.tts.voice.is_empty() {
+                    bail!("配置项 [tts] voice 不能为空");
+                }
+                if !language::is_chinese_dialect(&self.tts.dialect) {
+                    bail!(
+                        "配置项 [tts] dialect {:?} 不受支持；可用值: {:?}",
+                        self.tts.dialect,
+                        language::CHINESE_DIALECTS
+                    );
+                }
+                self.validate_custom_voices()?;
+            }
+            TtsProvider::Edge => self.validate_edge_voices()?,
         }
         if self.cache.file.as_os_str().is_empty()
             || self.cache.file.to_string_lossy().trim().is_empty()
         {
             bail!("配置项 [cache] file 不能为空");
         }
-        self.validate_custom_voices()?;
         self.validate_translate()?;
         self.validate_vrchat()?;
         if self.chunking.words == 0 {
             bail!("配置项 [chunking] words 必须大于 0");
+        }
+        Ok(())
+    }
+
+    /// 校验 `[tts.edge_voices]`：键必须是 30 种语言之一，值必须属于该语言。
+    fn validate_edge_voices(&self) -> Result<()> {
+        for (language, voice) in &self.tts.edge_voices {
+            if !crate::client::edge_voices::is_language(language) {
+                bail!(
+                    "配置项 [tts.edge_voices] 的语言 {language:?} 不受支持；可用值: {:?}",
+                    crate::client::edge_voices::LANGUAGES
+                );
+            }
+            if voice.is_empty() {
+                bail!("配置项 [tts.edge_voices] 的语言 {language:?} 音色不能为空");
+            }
+            if !crate::client::edge_voices::is_valid(language, voice) {
+                bail!(
+                    "配置项 [tts.edge_voices] 的音色 {voice:?} 不属于语言 {language:?}；\
+                     请选择该语言前缀的 Edge 音色"
+                );
+            }
         }
         Ok(())
     }
@@ -827,7 +896,15 @@ impl AppConfig {
         self.asr.provider == AsrProvider::Bailian
             || (self.translate.provider == TranslateProvider::Bailian
                 && (self.local.translate || self.others.translate))
-            || self.local.tts
+            || (self.tts.provider == TtsProvider::Bailian && self.local.tts)
+    }
+
+    /// 合成音频的采样率：百炼 22050 Hz，Edge 朗读 24 kHz。
+    pub fn tts_sample_rate(&self) -> u32 {
+        match self.tts.provider {
+            TtsProvider::Bailian => 22_050,
+            TtsProvider::Edge => 24_000,
+        }
     }
 
     /// `[tts] voice` 中引用的自定义音色名（`custom:<name>` 的 `<name>`）。
@@ -1241,6 +1318,11 @@ mod tests {
         assert_eq!(config.others.target, DEFAULT_OTHERS_TARGET);
         assert!(config.asr.hotwords.is_empty(), "未配置热词时为空列表");
         assert_eq!(config.tts.model, DEFAULT_TTS_MODEL);
+        assert_eq!(
+            config.tts.provider,
+            TtsProvider::Bailian,
+            "默认使用百炼合成"
+        );
         assert_eq!(config.tts.voice, DEFAULT_VOICE);
         assert_eq!(
             config.tts.dialect,
@@ -1821,6 +1903,49 @@ retention_secs = 12
             .collect();
         let err = validate_hotwords(&words).unwrap_err();
         assert!(format!("{err:#}").contains("最多"), "{err:#}");
+    }
+
+    #[test]
+    fn tts_edge_provider_and_voices_are_validated() {
+        let text = r#"
+[api]
+key = "sk-test"
+
+[tts]
+provider = "edge"
+
+[tts.edge_voices]
+zh = "zh-HK-HiuGaaiNeural"
+tl = "fil-PH-BlessicaNeural"
+no = "nb-NO-PernilleNeural"
+"#;
+        let config = AppConfig::from_toml_str(text).unwrap();
+        assert_eq!(config.tts.provider, TtsProvider::Edge);
+        assert_eq!(config.tts_sample_rate(), 24_000);
+        assert_eq!(
+            config.tts.edge_voices["fil"], "fil-PH-BlessicaNeural",
+            "tl 应归一为 fil"
+        );
+        assert!(!config.requires_api_key(), "Edge TTS 不需要 Key");
+        let out = config.to_toml_string().unwrap();
+        assert!(out.contains("[tts.edge_voices]"), "{out}");
+        assert!(out.contains("zh = \"zh-HK-HiuGaaiNeural\""), "{out}");
+
+        for (language, voice) in [
+            ("zh", "en-US-AriaNeural"),
+            ("xx", "zh-CN-XiaoxiaoNeural"),
+            ("zh", ""),
+        ] {
+            let text = format!(
+                "[api]\nkey = \"sk-test\"\n[tts]\nprovider = \"edge\"\n\
+                 [tts.edge_voices]\n{language} = \"{voice}\"\n"
+            );
+            let err = AppConfig::from_toml_str(&text).unwrap_err();
+            assert!(
+                format!("{err:#}").contains("[tts.edge_voices]"),
+                "language={language:?} voice={voice:?} 应被拒绝: {err:#}"
+            );
+        }
     }
 
     #[test]

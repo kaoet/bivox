@@ -1,4 +1,6 @@
 pub mod edge_translate;
+pub mod edge_tts;
+pub mod edge_voices;
 pub mod local_asr;
 pub mod qwen_asr;
 pub mod qwen_mt;

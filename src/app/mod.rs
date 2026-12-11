@@ -14,7 +14,7 @@ use crate::audio::device::AudioDeviceManager;
 use crate::audio::meter::MeterSmoother;
 use crate::config::{
     AppConfig, AsrProvider, CUSTOM_VOICE_PREFIX, DEFAULT_VOICE, TranslateGranularity,
-    TranslateProvider, VrchatDisplay,
+    TranslateProvider, TtsProvider, VrchatDisplay,
 };
 use crate::config_edit;
 use crate::events::{OthersLineState, OthersStatus, PipelineEvent, SessionState, Speaker};
@@ -323,9 +323,11 @@ impl BivoxApp {
         let wanted_voice = tts.selection();
 
         config_edit::update(&self.paths.config_file, |config| {
+            config.tts.provider = tts.provider;
+            config.tts.edge_voices = tts.edge_voices.clone();
             if model_dirty {
                 let model = tts.model.trim();
-                if model.is_empty() {
+                if model.is_empty() && tts.provider == TtsProvider::Bailian {
                     anyhow::bail!("合成模型不能为空");
                 }
                 config.tts.model = model.to_string();
@@ -369,7 +371,7 @@ impl BivoxApp {
             }
 
             if voice_dirty {
-                if wanted_voice.is_empty() {
+                if wanted_voice.is_empty() && tts.provider == TtsProvider::Bailian {
                     anyhow::bail!("当前音色不能为空");
                 }
                 config.tts.voice = wanted_voice;
@@ -1237,8 +1239,10 @@ fn config_signature(config: &AppConfig) -> String {
          others.target={}\n\
          vrchat.process={}\n\
          tts={}\n\
+         tts.provider={:?}\n\
          voice={}\n\
          dialect={}\n\
+         tts.edge_voices={:?}\n\
          cache={:?}\n\
          input={:?}\n\
          output={:?}\n\
@@ -1262,8 +1266,10 @@ fn config_signature(config: &AppConfig) -> String {
         config.others.target,
         config.vrchat.process,
         config.tts.model,
+        config.tts.provider,
         config.tts.voice,
         config.tts.dialect,
+        config.tts.edge_voices,
         config.cache.file,
         config.audio.input_device,
         config.audio.output_device,
@@ -1432,6 +1438,11 @@ pub fn run(paths: AppPaths) -> ExitCode {
             "已生成默认配置（尚未配置 API Key）：{}",
             paths.config_file.display()
         );
+    }
+
+    if config.tts.provider == crate::config::TtsProvider::Edge {
+        // best-effort：静默刷新 Edge 音色表，失败继续用内置快照。
+        crate::client::edge_voices::refresh_in_background();
     }
 
     let runtime = match tokio::runtime::Builder::new_multi_thread()
@@ -1617,6 +1628,24 @@ show_source = true
             config_signature(&base),
             config_signature(&provider_changed),
             "翻译引擎必须进指纹"
+        );
+    }
+
+    #[test]
+    fn config_signature_detects_tts_provider_and_edge_voices() {
+        let base = crate::config::AppConfig::from_toml_str(
+            "[api]\nkey = \"sk-test\"\n[tts]\nprovider = \"bailian\"\n",
+        )
+        .unwrap();
+        let edge = crate::config::AppConfig::from_toml_str(
+            "[api]\nkey = \"sk-test\"\n[tts]\nprovider = \"edge\"\n\
+             [tts.edge_voices]\nzh = \"zh-CN-YunxiNeural\"\n",
+        )
+        .unwrap();
+        assert_ne!(
+            config_signature(&base),
+            config_signature(&edge),
+            "TTS 引擎与 Edge 音色必须进指纹"
         );
     }
 

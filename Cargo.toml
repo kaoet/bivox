@@ -59,6 +59,10 @@ rfd = "0.17"
 rosc = "0.11"
 # 本地语音识别：sherpa-onnx 运行时（默认 static，ONNX Runtime 随库静态链接，无额外 DLL）
 sherpa-onnx = "2.0.4"
+# 免费在线语音合成：微软 Edge 朗读 WebSocket 客户端（MIT；自带鉴权与语音列表）
+msedge-tts = "0.4.1"
+# Edge 朗读返回 MP3；逐帧解码成 PCM 传给播放层（MIT）
+minimp3 = "0.6.1"
 
 # 单实例：按 exe 路径哈希创建命名 Mutex（仅 Windows 需要）
 [target.'cfg(windows)'.dependencies]

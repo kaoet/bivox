@@ -26,15 +26,17 @@ use crate::audio::device::AudioDeviceManager;
 use crate::audio::playback::AudioPlaybackEngine;
 use crate::client::AsrEvent;
 use crate::client::edge_translate::EdgeTranslateClient;
+use crate::client::edge_tts::{self, EdgeTtsConfig};
 use crate::client::local_asr::LocalAsrEngine;
 use crate::client::qwen_mt::QwenMtClient;
 use crate::client::qwen_tts::{QwenTtsClient, QwenTtsConfig, TtsChunkRequest};
-use crate::config::{AppConfig, AsrProvider, TranslateProvider};
+use crate::config::{AppConfig, AsrProvider, TranslateProvider, TtsProvider};
 use crate::events::{PipelineEvent, SessionState, Speaker};
 use crate::language::canonical_language;
 use crate::pipeline::asr_line::{self, AsrLine, AsrLineParams};
 use crate::pipeline::self_line::TranslationRuntime;
 use crate::pipeline::translator;
+use crate::voice::ActiveVoice;
 
 /// 取消检查间隔：ASR 事件本身是事件驱动的，短轮询兼顾停止响应速度与开销。
 pub(crate) const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(100);
@@ -479,9 +481,14 @@ pub async fn run(
 
     // 解析生效音色：系统音色原样返回；`custom:<名字>` 会把所有语言样本并行注册好（可能上传，耗时不定）。
     // `[self] tts = false` 时完全不解析音色（也不上传复刻），只上屏。
+    // Edge 档用固定占位音色：不复刻、不上传，只靠 `[tts.edge_voices]` 选择。
     let voice = if config.local.tts {
-        let voice = crate::voice::resolve_active_voice(&config).await?;
-        Some(voice)
+        match config.tts.provider {
+            TtsProvider::Bailian => Some(crate::voice::resolve_active_voice(&config).await?),
+            TtsProvider::Edge => Some(ActiveVoice::Builtin {
+                name: "Edge 朗读".to_string(),
+            }),
+        }
     } else {
         log::info!("未启用语音合成：跳过音色解析与 TTS");
         None
@@ -543,9 +550,9 @@ pub async fn run(
         return Ok(());
     }
 
-    // 扬声器输出引擎（TTS 默认 22050Hz）：只在启用语音合成时创建。
+    // 扬声器输出引擎（采样率随 TTS 引擎：百炼 22050 Hz，Edge 24000 Hz）。
     let playback_engine = match &out_dev {
-        Some(dev) => Some(AudioPlaybackEngine::new(dev, 22050)?),
+        Some(dev) => Some(AudioPlaybackEngine::new(dev, config.tts_sample_rate())?),
         None => None,
     };
     let playback = playback_engine.as_ref().map(|engine| engine.handle());
@@ -556,32 +563,79 @@ pub async fn run(
     let tx_tts = match &playback {
         Some(tts_playback) => {
             let (tx, rx) = mpsc::channel::<TtsChunkRequest>(100);
-            let tts_config = QwenTtsConfig {
-                api_key: api_key.clone(),
-                tts_model: config.tts.model.clone(),
-                ws_url: inference_ws_url.clone(),
-                dialect: config.tts.dialect.clone(),
-            };
-            let tts_playback = tts_playback.clone();
-            let events = events.clone();
-            let repaint = repaint.clone();
-            let running = handle.running.clone();
-            let user_stopped = handle.stop_requested.clone();
-            tasks.push(tokio::spawn(async move {
-                if let Err(err) =
-                    QwenTtsClient::run_duplex(tts_config, rx, tts_playback, running).await
-                {
-                    // 用户主动停止时的连接错误属于预期收尾，不弹错误条
-                    if !user_stopped.load(Ordering::SeqCst) {
-                        // best-effort: 界面可能已退出，失败只上报不阻塞
+            match config.tts.provider {
+                TtsProvider::Bailian => {
+                    let tts_config = QwenTtsConfig {
+                        api_key: api_key.clone(),
+                        tts_model: config.tts.model.clone(),
+                        ws_url: inference_ws_url.clone(),
+                        dialect: config.tts.dialect.clone(),
+                    };
+                    let tts_playback = tts_playback.clone();
+                    let events = events.clone();
+                    let repaint = repaint.clone();
+                    let running = handle.running.clone();
+                    let user_stopped = handle.stop_requested.clone();
+                    tasks.push(tokio::spawn(async move {
+                        if let Err(err) =
+                            QwenTtsClient::run_duplex(tts_config, rx, tts_playback, running).await
+                        {
+                            // 用户主动停止时的连接错误属于预期收尾，不弹错误条
+                            if !user_stopped.load(Ordering::SeqCst) {
+                                // best-effort: 界面可能已退出，失败只上报不阻塞
+                                let _ = events.send(PipelineEvent::Error {
+                                    context: "语音合成服务异常".to_string(),
+                                    detail: format!("{err:#}"),
+                                });
+                                repaint.request_repaint();
+                            }
+                        }
+                    }));
+                }
+                TtsProvider::Edge => {
+                    let edge_config = EdgeTtsConfig {
+                        voices: config.tts.edge_voices.clone(),
+                    };
+                    let tts_playback = tts_playback.clone();
+                    let events = events.clone();
+                    let repaint = repaint.clone();
+                    let running = handle.running.clone();
+                    let user_stopped = handle.stop_requested.clone();
+                    tasks.push(tokio::spawn(async move {
+                        let warn_events = events.clone();
+                        let warn_repaint = repaint.clone();
+                        let result = tokio::task::spawn_blocking(move || {
+                            edge_tts::run_duplex(
+                                edge_config,
+                                rx,
+                                tts_playback,
+                                running,
+                                move |message| {
+                                    let _ = warn_events.send(PipelineEvent::Warning {
+                                        context: "Edge 语音合成".to_string(),
+                                        detail: message,
+                                    });
+                                    warn_repaint.request_repaint();
+                                },
+                            )
+                        })
+                        .await;
+                        if user_stopped.load(Ordering::SeqCst) {
+                            return;
+                        }
+                        let detail = match result {
+                            Ok(Ok(())) => return,
+                            Ok(Err(err)) => format!("{err:#}"),
+                            Err(err) => format!("Edge TTS 任务异常: {err}"),
+                        };
                         let _ = events.send(PipelineEvent::Error {
                             context: "语音合成服务异常".to_string(),
-                            detail: format!("{err:#}"),
+                            detail,
                         });
                         repaint.request_repaint();
-                    }
+                    }));
                 }
-            }));
+            }
             Some(tx)
         }
         None => None,
