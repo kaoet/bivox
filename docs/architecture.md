@@ -15,8 +15,9 @@ Bivox 是一个 Windows 10/11 x64 桌面应用：采集麦克风音频，实时�
 - 纯 GUI（egui/eframe），便携模式：配置、缓存、日志都在 exe 同目录（D4）；
 - 内部全异步：tokio runtime 跑后台任务，eframe 占主线程（D5）；
 - 三个二进制：`bivox.exe`（GUI 主程序）与 `admin.exe` / `loopback_debug.exe` 两个调试 CLI（都不随发布包分发，D19）；
-- 外部依赖：阿里云百炼 DashScope 的 Qwen-Audio 实时 ASR/TTS WebSocket 接口、声音复刻 HTTP 接口，以及 ASR 预编译热词管理 HTTP 接口（D31）；
-- 翻译模式（`[self] translate`，D25）：ASR/打字文本先经 `qwen-mt-flash` 翻译成目标语言，再用目标语言音色合成，字幕以「译文 + 原文」双语呈现（M2，D26；独立 GUI 翻译页是 M3）；
+- 外部依赖：阿里云百炼 DashScope 的 Qwen-Audio 实时 ASR/TTS WebSocket 接口、声音复刻 HTTP 接口，以及 ASR 预编译热词管理 HTTP 接口（D31）；免费档使用本地 X-ASR、微软 Edge 网页翻译与 Edge 朗读。
+- 免费模式（无需百炼账号/Key）：`[asr] local` + `[translate] edge` + `[tts] edge`；由无 Key 引导窗口显式写入，不自动启动、不自动回退。
+- 翻译模式（`[self] translate`，D25）：ASR/打字文本先经 qwen-mt 或 Edge 免费翻译成目标语言，再用目标语言音色/Edge 音色合成，字幕以「译文 + 原文」双语呈现（D26）；
 - VRChat OSC 聊天框（`[vrchat.osc]`，D33/D42）：会话事件额外喂给独立后台任务，按固定 1 秒文本间隔、typing 跳变、可配置的历史句窗口（默认保留最近 30 秒）更新本机 `127.0.0.1:9000` 的 ChatBox；
 - 他人线路（`[others]`，D36/D40）：独立 tokio 任务用进程环回采集 VRChat 的音频 → 第二条 ASR，文本只进时间线上屏（不发 OSC、不做 TTS）；进程不可达时按退避自动重连，不影响会话；
 - 识别默认百炼云端；本地 X-ASR 模型随包分发，可离线识别中英、不需要 API Key（免费模式依赖它）。
@@ -31,8 +32,8 @@ Bivox 是一个 Windows 10/11 x64 桌面应用：采集麦克风音频，实时�
                       └─ 识别句子事件（text / is_sentence_end / sentence_id）
                            ├─ 语言判定（本地，逐 TTS task）
                            ├─ 流式文本分块（标点/词数阈值）
-                           │    └─ TTS：每句一个 run-task，continue-task 流式送文本
-                           │         └─ 返回 PCM 22050Hz binary 帧
+                           │    └─ TTS：百炼 Qwen run-task 或 Edge 朗读（按 provider）
+                           │         └─ 百炼返回 PCM 22050Hz；Edge 返回 MP3（解码为 24kHz）
                            │              └─ 播放队列 + 重采样到设备采样率 → 扬声器
                            └─ 事件泵：字幕 / 状态 / 错误 → egui 界面
 ```
@@ -46,7 +47,7 @@ Bivox 是一个 Windows 10/11 x64 桌面应用：采集麦克风音频，实时�
 
 翻译模式（`[self] translate = true`，D25）：
   ASR/打字文本 → 翻译模式分块（clause：标点离开尾部才切；sentence：只句终）
-    └─ 翻译 worker（qwen-mt-flash，单任务保序）→ 译文
+    └─ 翻译 worker（qwen-mt 或 Edge 翻译，单任务保序）→ 译文
          └─ 现有 TTS（目标语言音色）→ 播放
               └─ PipelineEvent::Asr（原文进度）+ PipelineEvent::Translation（译文/句终）
                    └─ 字幕：译文大字行 + 原文小字行，两行各自复制（D26）
@@ -101,7 +102,12 @@ src/
 │   ├── ws.rs            鉴权建连、Ping 保活、指数退避重连的公共骨架
 │   ├── qwen_asr.rs      Qwen-Audio 实时流式识别
 │   ├── qwen_tts.rs      Qwen-Audio-TTS 流式合成
-│   └── qwen_mt.rs       机器翻译（qwen-mt-flash，OpenAI 兼容 HTTP）
+│   ├── qwen_mt.rs       机器翻译（qwen-mt-flash，OpenAI 兼容 HTTP）
+│   ├── translate.rs     翻译请求的共用文本参数
+│   ├── edge_translate.rs 微软网页翻译（免费档，无需 Key）
+│   ├── edge_tts.rs      Edge 朗读（免费档；发音粒度、MP3 解码、429 冷却）
+│   ├── edge_voices.rs   内置 Edge 音色表与按语言选择
+│   └── local_asr.rs     X-ASR 本地识别引擎
 ├── pipeline/
 │   ├── asr_line.rs      识别线路接线：chunk → 电平 tap → ASR 任务 → AsrEvent（两条线路共用）
 │   ├── self_line.rs     我方调度：ASR → 语言判定 → 分块 → 翻译/TTS/字幕 + 打字输入
@@ -129,10 +135,11 @@ src/
 │   ├── language_list.rs 有序语言列表编辑器（两页共用，D38）
 │   ├── drag_reorder.rs  拖动排序（「≡」手柄 + 插入位置指示线；语言列表与音色样本共用）
 │   ├── asr_tab.rs       语音识别页：共用的识别模型与预编译热词
-│   ├── tts_tab.rs           语音合成页外壳：页头（保存/放弃）+ 中文方言 + 布局与草稿增删
-│   ├── tts_current_voice.rs 语音合成页：顶部「当前音色」选择
-│   ├── tts_voice_editor.rs  语音合成页：自定义音色样本编辑/排序/语速
-│   ├── translate_tab.rs 翻译页：共用的粒度、显示原文与翻译模型
+│   ├── tts_tab.rs           语音合成页外壳：引擎、模型/方言（百炼）、Edge 发音粒度与两栏音色、草稿增删
+│   ├── tts_current_voice.rs 百炼档「当前音色」选择
+│   ├── tts_voice_editor.rs  百炼档自定义音色样本编辑/排序/语速
+│   ├── translate_tab.rs 翻译页：引擎、共用的粒度、显示原文与翻译模型（百炼档）
+│   ├── key_guide.rs     无 Key 引导窗口（免费模式 / 填写 API Key / 取消）
 │   ├── vrchat_tab.rs    VRChat 页：采集进程、OSC 开关/端口/显示模式/历史句/保留时长、发送测试消息（D33/D38/D42）
 │   ├── settings_tab.rs  设置页：API Key、高级设置、整页保存
 │   ├── log_panel.rs     底部日志面板
@@ -285,7 +292,8 @@ main()
 字段级校验与跨字段规则集中在 `AppConfig::validate`；需要特别注意：
 
 - `[api] key` 缺省合法（未配置），显式空字符串非法；其余字段的显式空字符串同样非法。
-- `[tts] voice = "custom:<名字>"` 必须引用已定义的 `custom_voices` 条目。
+- `[tts] voice = "custom:<名字>"` 必须引用已定义的 `custom_voices` 条目；该规则只在 `[tts] provider = "bailian"` 时生效，Edge 档忽略音色/方言/自定义音色。
+- `[tts.edge_voices]` 只在 `[tts] provider = "edge"` 时逐项校验：键必须是 30 种 ASR 语言之一，值必须非空且前缀属于该语言；`[tts] granularity` 只对 Edge 生效。
 - 每个自定义音色至少一个样本；样本语言归一后不能重复。
 - 语言列表按线路各一份：`[self] languages`（我方，含打字输入的语言判定）与 `[others] languages`（对方）；`[asr]` 只保留两条线共用的模型与热词（D37）。
 - `[self] target` / `[others] target` 只在各自 `translate = true` 时校验是否为可合成语言；`[vrchat] process` 不能为空。
@@ -296,6 +304,8 @@ main()
 - WebSocket（ASR/TTS 共用）：`wss://{workspace_host}/api-ws/v1/inference`
 - HTTP（声音复刻 / ASR 热词管理共用基址）：`https://{workspace_host}/api/v1`
 - HTTP（翻译，OpenAI 兼容）：`https://{workspace_host}/compatible-mode/v1/chat/completions`
+- 免费翻译：`https://edge.microsoft.com/translate/translatetext`
+- 免费朗读：`wss://api.msedgeservices.com/tts/cognitiveservices/websocket/v1`（vendored `msedge-tts` 补丁）
 
 ### 4.3 配置写回
 
@@ -305,7 +315,7 @@ main()
 
 ### 4.4 配置指纹与热更新
 
-`app::config_signature` 手工拼接一组**顺序稳定**的字段：API Key、域名、ASR 引擎/模型/热词、我方线路（麦克风开关/语言列表/翻译开关/译文语言/TTS 开关）、对方线路（开关/语言列表/翻译开关/译文语言）、`[vrchat] process`、TTS 模型/音色/方言、缓存路径、设备、分块阈值、翻译模型/粒度（`show_source` 只影响渲染，不入指纹），以及按配置名排序的自定义音色与样本（含样本 `rate`）。**`[vrchat.osc]` 不入指纹**：由 `ChatboxService` 的 watch 实时读取，改设置不重启（D33）。不能使用 `format!("{config:?}")`（`HashMap` 的 Debug 顺序不稳定）。
+`app::config_signature` 手工拼接一组**顺序稳定**的字段：API Key、域名、ASR 引擎/模型/热词、我方线路（麦克风开关/语言列表/翻译开关/译文语言/TTS 开关）、对方线路（开关/语言列表/翻译开关/译文语言）、`[vrchat] process`、TTS 引擎/模型/音色/方言/`edge_voices`/`granularity`、缓存路径、设备、分块阈值、翻译引擎/模型/粒度（`show_source` 只影响渲染，不入指纹），以及按配置名排序的自定义音色与样本（含样本 `rate`）。**`[vrchat.osc]` 不入指纹**：由 `ChatboxService` 的 watch 实时读取，改设置不重启（D33）。不能使用 `format!("{config:?}")`（`HashMap` 的 Debug 顺序不稳定）。
 
 写回成功或「重新加载配置」后，`reload_config` 重新读取磁盘并同步界面状态，然后 `maybe_restart_session`：仅当会话处于 `Starting`/`Running` 且指纹变化时，停旧会话、等 `Idle` 后用新配置重启（D20）。重新加载失败时保留当前内存配置并显示 `config_reload_error`；写回会重新校验磁盘文件，非法时拒绝覆盖（D35）。
 
@@ -317,6 +327,7 @@ main()
 |---|---|
 | 主线程（eframe） | 绘制、处理输入、配置写回、启动/停止会话、排空事件、平滑电平 |
 | tokio 多线程 Runtime | 会话编排任务、麦克风/他人线路监督者、ASR 任务、TTS 任务、声音复刻网络请求 |
+| Edge TTS 专用 OS 线程 | 阻塞 WebSocket 合成 + MP3 解码；不进入 tokio blocking 池，半开连接不阻塞关窗 |
 | cpal 采集回调线程 | 混音、重采样、按块 `try_send` 到采集通道 |
 | cpal 播放回调线程 | 从播放队列取样本填缓冲区，不足补静音 |
 | 线路监督者任务 | 按 `watch` 期望状态启停麦克风线路或 `others_line`；释放设备/线程 |
@@ -379,7 +390,7 @@ pipeline::self_line ──(经 session::emit 克隆, unbounded)──▶ Chatbox
 - 输入输出契约与云端一致：收 16 kHz PCM16 块 → `accept_waveform` → 每个块后解码并产出 `AsrEvent`；`text` 是当前句完整文本（会修订），`sentence_id` 按句自增。
 - 句终由 sherpa 端点检测给出：rule1 2.4 s（无内容也切）、rule2 0.8 s（有内容后的尾部静音）、rule3 20 s（单句上限）；句终发最终文本，音频通道关闭时补 0.8 s 静音收口。
 - 本地档**没有 VAD**（音频全量进入模型，可参考 M4 的观察结论）、**不支持热词**、没有断线重连；模型文件缺失时启动直接报错。
-- 只用本地识别、且关闭翻译与合成时，会话启动不要求 API Key（`AppConfig::requires_api_key`）。
+- 只用本地识别、且关闭翻译与合成时，会话启动不要求 API Key；免费模式的 Edge 翻译/朗读也不要求 Key（`AppConfig::requires_api_key`）。
 
 ---
 
@@ -411,6 +422,14 @@ TTS 返回的 22050Hz PCM16 进入 `AudioPlaybackHandle` 的队列；输出设�
 - 若当前 ASR 句的 TTS task 还开着（会话侧 `tts_task_language` 非空），会话先发「空文本 + 句终」：TTS 只发 `finish-task` 正常收口已收到的文本，然后新请求自然成为下一个 task。
 - 若 ASR 当前句尚未句终，会话先按「已送 TTS 前缀」把字幕句收尾，再丢弃该句剩余事件到服务端句终，期间不再送 TTS；因此被丢弃部分的文本不会被合成。
 - 播放层与 TTS 客户端因此无需感知“打字输入”：它们只看到正常的 task 序列。
+
+### 7.5 Edge 朗读（`client/edge_tts.rs`）
+
+- 协议：vendored `msedge-tts`，WebSocket 走 `wss://api.msedgeservices.com/tts/cognitiveservices/websocket/v1`（`Ocp-Apim-Subscription-Key`）；上游 0.4.1 的旧域名在部分网络会被重置，仓库只 patch 端点和 `can_write` 检查。
+- 消费 `TtsChunkRequest`，按 `[tts] granularity` 合并/切分：`chunk` 逐块、`punctuation` 遇标点、`sentence` 等句终；标点集合与切分规则来自 `src/text.rs`。每个文本段先完整收 MP3，再用 `minimp3` 解码、裁掉首尾静音，推入 24 kHz 播放队列。
+- 音色按句子语言从 `edge_voices` 选择；`[tts.edge_voices]` 按语言覆盖，未配置用默认映射；配置音色被服务端拒绝时回退默认并记日志。
+- 失败：发送前 `can_write()`，已关闭静默重连；首次失败重连成功只记 INFO；429 进入 15s→120s 指数冷却，冷却期丢片段不请求；只有最终仍失败才上报运行告警。不自动切换百炼。
+- 线程：阻塞 WebSocket 跑在独立 `std::thread`，不是 `spawn_blocking`，避免半开 socket 阻塞 tokio runtime 关闭/关窗。
 
 ---
 
@@ -568,13 +587,14 @@ TTS 返回的 22050Hz PCM16 进入 `AudioPlaybackHandle` 的队列；输出设�
 | 自己 | 我方线路 | `[self]` 的麦克风开关、语言列表、翻译开关与目标语言、合成开关；麦克风开关切换即写回并启停线路（D43），其余字段 Tab 级保存/放弃更改（D38）；运行中保存其余字段触发 D20 热重启 |
 | 他人 | 他人线路 | `[others]` 的侦听开关、语言列表、翻译开关与目标语言；侦听开关切换即写回并启停线路（D43），其余字段 Tab 级保存/放弃更改（D38）；音源在「VRChat」页设置 |
 | 语音识别 | 共用的识别引擎 + 云端模型 + 预编译热词 | 引擎二选一（默认百炼云端 / 本地模型）；本地档显示模型目录与文件是否齐备（`models/x-asr/`，不可编辑）；云端档显示模型输入框（可恢复默认）与热词多行文本框（一行一个，权重固定 50 超级热词、最多 50 条）；Tab 级保存/放弃更改（一次保存引擎/模型/热词，D32/D38）；运行中保存触发 D20 热重启；热词在下一次会话启动时自动同步到百炼（D31） |
-| 语音合成 | 合成模型 + 当前音色 + 中文方言 + 自定义音色编辑器 | 顶部合成模型输入框（可恢复默认），Radio 现有/自定义音色 + 中文方言下拉（选项来自 `CHINESE_DIALECTS`）；Tab 级保存/放弃更改；左侧列表、右侧详情（显示名、键名、样本增删/拖拽排序、语言下拉、`rfd` 选音频、每个样本的语速滑条与「重置」）。页面拆为 `tts_tab.rs`（外壳/模型/方言/列表编排）+ `tts_current_voice.rs` + `tts_voice_editor.rs` |
-| 翻译 | 共用的翻译设置 | 粒度二选一 + 显示原文开关 + 翻译模型输入/应用（D25/D26/D38）；`show_source` 只影响渲染、不重启，粒度变化触发 D20 热重启 |
+| 语音合成 | 合成引擎 + 百炼模型/音色/方言 + Edge 发音粒度/音色 | 顶部引擎二选一（默认百炼 / Edge 免费）；百炼档保留模型、现有/自定义音色、中文方言、自定义音色编辑器；Edge 档隐藏百炼控件，显示发音粒度（chunk/punctuation/sentence）与 30 种语言的音色两栏（`[tts.edge_voices]`，只列同语言前缀），无复刻/方言。Tab 级保存/放弃更改；运行中保存触发 D20 |
+| 翻译 | 共用的翻译设置 | 引擎二选一（默认百炼 / Edge 免费）+ 粒度二选一 + 显示原文开关 + 模型输入/应用（仅百炼）；`show_source` 只影响渲染、不重启，引擎/粒度变化触发 D20 |
 | VRChat | 采集进程 + OSC 聊天框 | `[vrchat] process` 文本框 + 「应用」（D36/D38：进指纹，运行中应用会重启会话）；OSC 启用开关、发送端口（1–65535）、三种显示模式、发送测试消息（D33；改值即保存、不重启）；测试消息立即发送、不走 1 秒文本节流 |
-| 设置 | 百炼 + 高级设置 | 整页「保存 / 放弃更改」：百炼（API Key 留空 = 清除、接入域名）与高级设置（缓存文件、分块词数）一次写回；底部「重新加载配置」「打开程序目录」；未配置 Key 时显示弱提示 |
+| 设置 | 百炼 + 高级设置 | 整页「保存 / 放弃更改」：百炼（API Key 留空 = 清除、接入域名）与高级设置（缓存文件、分块词数）一次写回；底部「重新加载配置」「打开程序目录」；未配置 Key 的提示由无 Key 引导窗口负责 |
 
+- 无 Key 引导：`start_session` 在 `requires_api_key()` 且 Key 为空时只设置 `key_guide`，不启动、不改配置、不跳页；`key_guide.rs` 用 `egui::Modal` 列出需要的功能。免费模式一次写回 `asr=local` / `translate=edge` / `tts=edge`，只改与当前值不同的项；本地模型文件缺失时按钮禁用；成功后关闭窗口并停留实时页，不自动开始。
 - 错误展示：启动横幅（黄）、配置重新加载失败（红）、他人线路状态横幅（黄，实时状态、带倒计时、不可手动关闭，D40）、运行告警（黄，可清除，D8/D31）、管线错误（红，可清除）、写回错误（页内红字）、崩溃信息（红）。配置启动失败不会进入主界面，而是原生错误弹窗后退出（D35）。
-- 语音合成页的“脏”状态 = 合成模型 / 音色草稿 / 当前音色 / 中文方言任一与配置不一致；保存/放弃按钮只在脏时可用；`● 未保存` 为琥珀色提示。
+- 语音合成页的“脏”状态 = 合成引擎 / 百炼模型 / 音色草稿 / 当前音色 / 方言 / Edge 发音粒度 / `[tts.edge_voices]` 任一与配置不一致；百炼控件与 Edge 控件按引擎二选一显示。
 - 语音识别页的“脏”状态 = 模型 / 归一化后的热词列表任一与配置不一致（空行/重复项不算改动）。
 - 「自己」「他人」页的“脏”状态 = 该页所有草稿字段与 `[self]` / `[others]` 任一不一致；保存写成一次类型化写回（D38）。
 - 语言列宽度、字号、颜色衰减等实现细节见 `gui/realtime_tab.rs` 的常量；对话时间线由 `timeline::Timeline` 的纯函数维护（`apply_asr` / `apply_translation` / `push_typed`，每条消息带来源 `Speaker`），GUI 与 VRChat OSC 任务共用同一份归约逻辑，并有单测覆盖。
@@ -585,8 +605,8 @@ TTS 返回的 22050Hz PCM16 进入 `AudioPlaybackHandle` 的队列；输出设�
 ## 13. 测试与验证
 
 - 测试全部是模块内 `#[cfg(test)]` / `#[tokio::test]`；数量以 `cargo test` 输出为准（`bin` 下的调试工具另有少量单测）。
-- 覆盖重点：配置解析/校验、`config_edit` 写回、音色草稿、字幕 reducer、语言判定、分块（含翻译模式策略与安全尾）、ASR/TTS 协议解析、翻译客户端（协议/重试/错误）、缓存、预编译热词注册与管理 API、PCM 电平映射与平滑、`Timeline::drop_open`、进程环回配速与进程发现、单实例命名、VRChat 聊天框合成/截断/OSC 编码/1 秒节流等纯逻辑。
-- Mock 方式：WebSocket 测试在测试内起本地 `TcpListener` 手写握手/报文；HTTP 测试使用 `voice/mock_http.rs`；**不访问真实百炼网络**。
+- 覆盖重点：配置解析/校验（含 provider、Edge 音色、granularity）、`config_edit` 写回、音色草稿、字幕 reducer、语言判定、分块（含翻译模式策略与安全尾、共享标点）、ASR/TTS 协议解析、翻译客户端（协议/重试/错误、Edge mock）、Edge TTS 音色/粒度/静音裁剪/429 判定、缓存、预编译热词注册与管理 API、PCM 电平映射与平滑、`Timeline::drop_open`、进程环回配速与进程发现、单实例命名、VRChat 聊天框合成/截断/OSC 编码/1 秒节流等纯逻辑。
+- Mock 方式：WebSocket 测试在测试内起本地 `TcpListener` 手写握手/报文；HTTP 测试使用 `voice/mock_http.rs`；**不访问真实百炼/微软网络**。
 - UI 验证：`EGUI_INSPECTION=1` + egui_mcp 做真实点击与截图；顶栏开关需要额外验证「运行中只启停该线路、不重启会话」「页签 checkbox 同步」「900px 最小宽度」；没有 UI 自动化测试（不使用 egui_kittest，D14）。
 - 静态截图：glow 变体 + `EFRAME_SCREENSHOT_TO`（wgpu 不支持该调试特性）。
 - 发布前人工冒烟：开始/停止、配置保存、双开单实例、release 启动、便携目录行为。
@@ -633,7 +653,8 @@ TTS 返回的 22050Hz PCM16 进入 `AudioPlaybackHandle` 的队列；输出设�
 - **字幕/事件**：翻译模式下 `PipelineEvent::Asr` 只描述原文进度（`sent_bytes` = 已送翻译源文长度、`is_sentence_end` 恒 false、`language` = 源语言）；`PipelineEvent::Translation{text, sent_bytes, is_sentence_end, language, sentence_id}` 负责译文与句终（`language` 固定为目标语言）。`Timeline` 用 `apply_source` / `apply_translation` 维护双语当前行与历史，同一 `sentence_id` 去重（D26）。
 - **双语渲染**：实时页一条消息 = 一个气泡，气泡内自上而下是原文小字弱色行（13pt）、主行大字（20pt）；语言代码画在气泡外侧、朝对话中线的一边（他人气泡右侧 / 我方气泡左侧），不占气泡内的行高；我方气泡靠右、他人气泡靠左（D39）；`show_source = false` 只渲染主行（D26）。
 - **失败处理**：翻译失败发 `PipelineEvent::Error`（D8），该片段不送 TTS，后续片段继续。
-- **验证**：`cargo test` 覆盖 qwen_mt 协议/重试/错误、chunker 安全尾、config 校验与语言表、字幕双语 reducer；运行期用真实接口 + 打字输入验证 zh→en / zh→ja 双语字幕与源/译文各自复制，`show_source` 热加载即时生效，ASR 语音路径用环境语音间接验证；M3 用「翻译」页验证开关/目标语言/粒度改动触发 D20 热重启、`show_source` 不重启、配置写回保留 `model`。
+- **验证**：`cargo test` 覆盖 qwen_mt/Edge 翻译协议/重试/错误、chunker 安全尾、config 校验与语言表、字幕双语 reducer；运行期用真实接口 + 打字输入验证 zh→en / zh→ja / zh→vi 双语字幕与源/译文各自复制，`show_source` 热加载即时生效；用「翻译」页验证引擎/目标语言/粒度改动触发 D20 热重启、`show_source` 不重启。
+- **免费翻译档**：`[translate] provider = "edge"` 时翻译 worker 使用 `edge_translate`（`https://edge.microsoft.com/translate/translatetext`），`model` 被忽略、不要求 Key；失败按 D8 显示错误条，不自动切回百炼。目标语言与翻译粒度/字幕逻辑不变。
 
 ---
 
