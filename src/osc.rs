@@ -309,7 +309,6 @@ impl Runtime {
                 self.tick(now);
             }
             PipelineEvent::Devices { .. }
-            | PipelineEvent::VoiceInfo { .. }
             | PipelineEvent::OthersStatus(_)
             | PipelineEvent::LineError { .. }
             | PipelineEvent::Warning { .. }

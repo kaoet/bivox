@@ -55,25 +55,25 @@ fn show_content(app: &mut BivoxApp, ui: &mut egui::Ui) {
     ui.add_space(8.0);
 }
 
-/// 「识别引擎」：本地模型 / 百炼云端。
+/// 「识别引擎」：百炼云端 / 本地模型。
 fn show_provider(app: &mut BivoxApp, ui: &mut egui::Ui) {
     ui.label(egui::RichText::new("识别引擎").strong());
     ui.horizontal(|ui| {
         ui.radio_value(
             &mut app.drafts.asr.provider,
-            AsrProvider::Local,
-            "本地模型（离线、中英）",
+            AsrProvider::Bailian,
+            "百炼云端（多语种）",
         );
         ui.radio_value(
             &mut app.drafts.asr.provider,
-            AsrProvider::Bailian,
-            "百炼云端（多语种）",
+            AsrProvider::Local,
+            "本地模型（离线、中英）",
         );
     });
     ui.label(
         egui::RichText::new(
-            "本地模型随程序分发，不联网、不需要 API Key、不支持热词，只识别中文与英文；\
-             百炼云端支持多语种与预编译热词，需要 API Key。",
+            "百炼云端支持多语种与预编译热词，需要 API Key；本地模型随程序分发，\
+             不联网、不需要 API Key、不支持热词，只识别中文与英文。",
         )
         .weak(),
     );

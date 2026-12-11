@@ -7,10 +7,29 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use anyhow::Result;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::task::JoinHandle;
 
-use crate::client::qwen_mt::{QwenMtClient, TranslateRequest};
+use crate::client::edge_translate::EdgeTranslateClient;
+use crate::client::qwen_mt::QwenMtClient;
+use crate::client::translate::TranslateRequest;
+
+/// 翻译后端：百炼 `qwen-mt` 或微软 Edge 网页翻译。
+#[derive(Clone)]
+pub enum TranslateBackend {
+    Qwen(QwenMtClient),
+    Edge(EdgeTranslateClient),
+}
+
+impl TranslateBackend {
+    async fn translate(&self, request: &TranslateRequest) -> Result<String> {
+        match self {
+            Self::Qwen(client) => client.translate(request).await,
+            Self::Edge(client) => client.translate(request).await,
+        }
+    }
+}
 
 /// 待翻译的一段文本。
 #[derive(Debug, Clone)]
@@ -40,7 +59,7 @@ pub struct TranslationDone {
 /// `running` 复用会话的运行标志：用户停止后 worker 在下一个任务边界退出。
 /// 返回的句柄需要由会话在收尾时等待（与 ASR/TTS 任务同样的 3s 上限）。
 pub fn spawn(
-    client: QwenMtClient,
+    backend: TranslateBackend,
     target_language: String,
     running: Arc<AtomicBool>,
 ) -> (
@@ -58,7 +77,7 @@ pub fn spawn(
             let result = if job.skip_translation {
                 Ok(job.text.clone())
             } else {
-                client
+                backend
                     .translate(&TranslateRequest::new(
                         &job.text,
                         &job.source_language,
@@ -89,13 +108,15 @@ mod tests {
     use super::*;
     use crate::voice::mock_http::{MockHttpServer, MockResponse};
 
-    fn client_for(server: &MockHttpServer) -> QwenMtClient {
-        QwenMtClient::new(
-            "sk-test",
-            "qwen-mt-flash",
-            format!("{}/compatible-mode/v1/chat/completions", server.base_url()),
+    fn backend_for(server: &MockHttpServer) -> TranslateBackend {
+        TranslateBackend::Qwen(
+            QwenMtClient::new(
+                "sk-test",
+                "qwen-mt-flash",
+                format!("{}/compatible-mode/v1/chat/completions", server.base_url()),
+            )
+            .expect("构造翻译客户端"),
         )
-        .expect("构造翻译客户端")
     }
 
     fn job(text: &str, is_sentence_end: bool) -> TranslationJob {
@@ -122,7 +143,7 @@ mod tests {
 
         let running = Arc::new(AtomicBool::new(true));
         let (tx_job, mut rx_done, handle) =
-            spawn(client_for(&server), "en".to_string(), running.clone());
+            spawn(backend_for(&server), "en".to_string(), running.clone());
 
         tx_job.send(job("一", false)).expect("发送任务 1");
         tx_job.send(job("二", false)).expect("发送任务 2");
@@ -148,6 +169,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn edge_backend_translates_through_worker() {
+        let server = MockHttpServer::start(|_request| {
+            MockResponse::json(r#"[{"translations":[{"text":"edge-ok"}]}]"#)
+        })
+        .await;
+        let backend = TranslateBackend::Edge(
+            crate::client::edge_translate::EdgeTranslateClient::with_endpoint(format!(
+                "{}/translate/translatetext",
+                server.base_url()
+            ))
+            .expect("构造 Edge 翻译客户端"),
+        );
+
+        let running = Arc::new(AtomicBool::new(true));
+        let (tx_job, mut rx_done, handle) = spawn(backend, "en".to_string(), running);
+
+        tx_job.send(job("你好", true)).expect("发送任务");
+        let done = rx_done.recv().await.expect("等待结果");
+        assert_eq!(done.result.as_deref(), Ok("edge-ok"));
+
+        drop(tx_job);
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(1), handle).await;
+    }
+
+    #[tokio::test]
     async fn skips_http_when_source_equals_target() {
         let server = MockHttpServer::start(|_request| {
             MockResponse::json(r#"{"choices":[{"message":{"content":"should-not-be-used"}}]}"#)
@@ -155,7 +201,7 @@ mod tests {
         .await;
 
         let running = Arc::new(AtomicBool::new(true));
-        let (tx_job, mut rx_done, _handle) = spawn(client_for(&server), "zh".to_string(), running);
+        let (tx_job, mut rx_done, _handle) = spawn(backend_for(&server), "zh".to_string(), running);
 
         let mut skipped = job("你好", true);
         skipped.skip_translation = true;
@@ -171,7 +217,7 @@ mod tests {
         let server = MockHttpServer::start(|_request| MockResponse::json("{}")).await;
 
         let running = Arc::new(AtomicBool::new(false));
-        let (tx_job, _rx_done, handle) = spawn(client_for(&server), "en".to_string(), running);
+        let (tx_job, _rx_done, handle) = spawn(backend_for(&server), "en".to_string(), running);
 
         tx_job.send(job("不会处理", true)).expect("发送任务");
         let _ = tokio::time::timeout(std::time::Duration::from_secs(1), handle)

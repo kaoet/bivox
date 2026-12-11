@@ -25,16 +25,16 @@ use crate::audio::capture::AudioCapture;
 use crate::audio::device::AudioDeviceManager;
 use crate::audio::playback::AudioPlaybackEngine;
 use crate::client::AsrEvent;
+use crate::client::edge_translate::EdgeTranslateClient;
 use crate::client::local_asr::LocalAsrEngine;
 use crate::client::qwen_mt::QwenMtClient;
 use crate::client::qwen_tts::{QwenTtsClient, QwenTtsConfig, TtsChunkRequest};
-use crate::config::{AppConfig, AsrProvider};
+use crate::config::{AppConfig, AsrProvider, TranslateProvider};
 use crate::events::{PipelineEvent, SessionState, Speaker};
 use crate::language::canonical_language;
 use crate::pipeline::asr_line::{self, AsrLine, AsrLineParams};
 use crate::pipeline::self_line::TranslationRuntime;
 use crate::pipeline::translator;
-use crate::voice::ActiveVoice;
 
 /// 取消检查间隔：ASR 事件本身是事件驱动的，短轮询兼顾停止响应速度与开销。
 pub(crate) const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(100);
@@ -481,9 +481,6 @@ pub async fn run(
     // `[self] tts = false` 时完全不解析音色（也不上传复刻），只上屏。
     let voice = if config.local.tts {
         let voice = crate::voice::resolve_active_voice(&config).await?;
-        emit(PipelineEvent::VoiceInfo {
-            display: describe_voice(&voice),
-        });
         Some(voice)
     } else {
         log::info!("未启用语音合成：跳过音色解析与 TTS");
@@ -597,13 +594,18 @@ pub async fn run(
     let translate_target = canonical_language(&config.local.target).to_string();
     let (translation, rx_mt) = if translate_enabled {
         let target = translate_target.clone();
-        let client = QwenMtClient::new(
-            api_key.clone(),
-            translate.model.clone(),
-            config.translate_chat_url(),
-        )?;
+        let backend = match translate.provider {
+            TranslateProvider::Bailian => translator::TranslateBackend::Qwen(QwenMtClient::new(
+                api_key.clone(),
+                translate.model.clone(),
+                config.translate_chat_url(),
+            )?),
+            TranslateProvider::Edge => {
+                translator::TranslateBackend::Edge(EdgeTranslateClient::new()?)
+            }
+        };
         let (tx_job, done_rx, worker) =
-            translator::spawn(client, target.clone(), handle.running.clone());
+            translator::spawn(backend, target.clone(), handle.running.clone());
         tasks.push(worker);
         (Some(TranslationRuntime::new(target, tx_job)), Some(done_rx))
     } else {
@@ -626,6 +628,7 @@ pub async fn run(
             .then(|| crate::pipeline::others_line::OthersTranslate {
                 model: config.translate.model.clone(),
                 chat_url: config.translate_chat_url(),
+                provider: config.translate.provider,
                 target: canonical_language(&config.others.target).to_string(),
                 granularity: config.translate.granularity,
             }),
@@ -760,16 +763,4 @@ pub async fn run(
 
     emit(PipelineEvent::StateChanged(SessionState::Idle));
     Ok(())
-}
-
-fn describe_voice(voice: &ActiveVoice) -> String {
-    match voice {
-        ActiveVoice::Builtin { name } => format!("系统/指定音色 {name}"),
-        ActiveVoice::Custom(custom) => format!(
-            "自定义「{}」语言声线：{}（默认 {}，缺语言回退第一个样本）",
-            custom.display_name,
-            custom.languages().join(", "),
-            custom.default_language
-        ),
-    }
 }

@@ -22,9 +22,10 @@ use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 
 use crate::audio::process_capture::{self, ProcessCapture};
 use crate::client::AsrEvent;
+use crate::client::edge_translate::EdgeTranslateClient;
 use crate::client::local_asr::LocalAsrEngine;
 use crate::client::qwen_mt::QwenMtClient;
-use crate::config::TranslateGranularity;
+use crate::config::{TranslateGranularity, TranslateProvider};
 use crate::events::{OthersLineState, OthersStatus, PipelineEvent, Speaker};
 use crate::language::LanguageTracker;
 use crate::pipeline::asr_line::{self, AsrLineParams};
@@ -32,7 +33,7 @@ use crate::pipeline::chunker::{ChunkPolicy, TextChunker};
 use crate::pipeline::self_line::{
     SentenceLanguageState, TranslationRuntime, dispatch_translation_jobs,
 };
-use crate::pipeline::translator::{self, TranslationDone};
+use crate::pipeline::translator::{self, TranslateBackend, TranslationDone};
 
 /// 重连退避：1s → 2s → 4s → 8s → 10s（封顶，之后一直用 10s）。
 const BACKOFF: [Duration; 5] = [
@@ -56,6 +57,7 @@ const MT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
 pub struct OthersTranslate {
     pub model: String,
     pub chat_url: String,
+    pub provider: TranslateProvider,
     pub target: String,
     pub granularity: TranslateGranularity,
 }
@@ -176,25 +178,34 @@ pub async fn run(params: Params) {
 
     // 翻译 worker：整个运行期共用一份，重连不重建。
     let (mut translation, mut rx_mt, mut mt_worker) = match &translate {
-        Some(cfg) => match QwenMtClient::new(api_key, cfg.model.clone(), cfg.chat_url.clone()) {
-            Ok(client) => {
-                let (tx_job, done_rx, worker) =
-                    translator::spawn(client, cfg.target.clone(), running.clone());
-                (
-                    Some(TranslationRuntime::new(cfg.target.clone(), tx_job)),
-                    Some(done_rx),
-                    Some(worker),
-                )
+        Some(cfg) => {
+            let backend: Result<TranslateBackend> = match cfg.provider {
+                TranslateProvider::Bailian => {
+                    QwenMtClient::new(api_key, cfg.model.clone(), cfg.chat_url.clone())
+                        .map(TranslateBackend::Qwen)
+                }
+                TranslateProvider::Edge => EdgeTranslateClient::new().map(TranslateBackend::Edge),
+            };
+            match backend {
+                Ok(backend) => {
+                    let (tx_job, done_rx, worker) =
+                        translator::spawn(backend, cfg.target.clone(), running.clone());
+                    (
+                        Some(TranslationRuntime::new(cfg.target.clone(), tx_job)),
+                        Some(done_rx),
+                        Some(worker),
+                    )
+                }
+                Err(err) => {
+                    log::error!("他人语音：翻译客户端初始化失败，本次只显示原文：{err:#}");
+                    emit.send(PipelineEvent::Warning {
+                        context: "他人语音翻译未启用".to_string(),
+                        detail: format!("翻译客户端初始化失败，本次只显示原文：{err:#}"),
+                    });
+                    (None, None, None)
+                }
             }
-            Err(err) => {
-                log::error!("他人语音：翻译客户端初始化失败，本次只显示原文：{err:#}");
-                emit.send(PipelineEvent::Warning {
-                    context: "他人语音翻译未启用".to_string(),
-                    detail: format!("翻译客户端初始化失败，本次只显示原文：{err:#}"),
-                });
-                (None, None, None)
-            }
-        },
+        }
         None => (None, None, None),
     };
 

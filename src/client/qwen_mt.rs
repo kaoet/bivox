@@ -12,6 +12,8 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
+use crate::client::translate::TranslateRequest;
+
 /// 建立连接超时。
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -26,31 +28,6 @@ const RATE_LIMIT_BACKOFF: Duration = Duration::from_secs(1);
 
 /// 最多尝试次数（首次 + 一次重试），避免持续失败时一直拖住字幕。
 const MAX_ATTEMPTS: usize = 2;
-
-/// 一次翻译请求。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TranslateRequest {
-    pub text: String,
-    /// 源语言：ISO 代码或 `auto`（自动检测）。
-    pub source_language: String,
-    /// 目标语言：ISO 代码。
-    pub target_language: String,
-}
-
-impl TranslateRequest {
-    /// 构造请求（文本去掉首尾空白；空文本仍由 [`QwenMtClient::translate`] 拒绝）。
-    pub fn new(
-        text: impl Into<String>,
-        source_language: impl Into<String>,
-        target_language: impl Into<String>,
-    ) -> Self {
-        Self {
-            text: text.into().trim().to_string(),
-            source_language: source_language.into(),
-            target_language: target_language.into(),
-        }
-    }
-}
 
 /// `qwen-mt` 翻译客户端（克隆便宜：内部 `reqwest::Client` 共享连接池）。
 #[derive(Clone)]

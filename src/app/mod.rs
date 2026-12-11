@@ -13,7 +13,8 @@ use tokio::sync::mpsc;
 use crate::audio::device::AudioDeviceManager;
 use crate::audio::meter::MeterSmoother;
 use crate::config::{
-    AppConfig, AsrProvider, CUSTOM_VOICE_PREFIX, DEFAULT_VOICE, TranslateGranularity, VrchatDisplay,
+    AppConfig, AsrProvider, CUSTOM_VOICE_PREFIX, DEFAULT_VOICE, TranslateGranularity,
+    TranslateProvider, VrchatDisplay,
 };
 use crate::config_edit;
 use crate::events::{OthersLineState, OthersStatus, PipelineEvent, SessionState, Speaker};
@@ -581,16 +582,18 @@ impl BivoxApp {
         self.finish_config_write(result, "已保存音频设备");
     }
 
-    /// 更新翻译页负责的共用字段：`[translate]` 的粒度与是否显示原文（D3/D27/D38）。
+    /// 更新翻译页负责的共用字段：`[translate]` 的引擎、粒度与是否显示原文（D3/D27/D38）。
     ///
     /// 每条线路的翻译开关与目标语言在「自己」/「他人」页；
     /// `show_source` 不进配置指纹，改后立即生效、不重启会话。
     pub fn update_translate_settings(
         &mut self,
+        provider: TranslateProvider,
         granularity: TranslateGranularity,
         show_source: bool,
     ) {
         let result = self.write_config(|config| {
+            config.translate.provider = provider;
             config.translate.granularity = granularity;
             config.translate.show_source = show_source;
             Ok(())
@@ -1022,7 +1025,6 @@ impl BivoxApp {
             PipelineEvent::Devices { input, output } => {
                 info!("实时管线设备已打开：输入 {input} / 输出 {output}");
             }
-            PipelineEvent::VoiceInfo { display } => info!("合成音色：{display}"),
             PipelineEvent::Asr {
                 speaker,
                 text,
@@ -1241,6 +1243,7 @@ fn config_signature(config: &AppConfig) -> String {
          input={:?}\n\
          output={:?}\n\
          chunk={}\n\
+         translate.provider={:?}\n\
          translate.model={}\n\
          translate.granularity={}\n",
         config.api.key,
@@ -1265,6 +1268,7 @@ fn config_signature(config: &AppConfig) -> String {
         config.audio.input_device,
         config.audio.output_device,
         config.chunking.words,
+        config.translate.provider,
         config.translate.model,
         config.translate.granularity.label(),
     );
@@ -1603,6 +1607,17 @@ show_source = true
         )
         .unwrap();
         assert_eq!(config_signature(&base), config_signature(&show_changed));
+
+        let provider_changed = crate::config::AppConfig::from_toml_str(&toml.replace(
+            "[translate]\nshow_source",
+            "[translate]\nprovider = \"edge\"\nshow_source",
+        ))
+        .unwrap();
+        assert_ne!(
+            config_signature(&base),
+            config_signature(&provider_changed),
+            "翻译引擎必须进指纹"
+        );
     }
 
     #[test]

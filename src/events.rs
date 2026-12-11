@@ -98,9 +98,6 @@ pub enum PipelineEvent {
         input: String,
         output: String,
     },
-    VoiceInfo {
-        display: String,
-    },
     /// ASR 当前句（会持续修订；`is_sentence_end` 表示这句结束）。
     ///
     /// `sent_bytes`：`text` 中已送入下一步的字节前缀长度（一定是字符边界），

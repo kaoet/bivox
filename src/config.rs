@@ -287,6 +287,27 @@ impl TranslateGranularity {
     }
 }
 
+/// `[translate] provider`：翻译引擎。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum TranslateProvider {
+    /// 百炼 `qwen-mt` 兼容端点：需要 API Key。
+    #[default]
+    Bailian,
+    /// 微软 Edge 网页翻译接口：不需要 API Key。
+    Edge,
+}
+
+impl TranslateProvider {
+    /// 配置/日志里的稳定写法。
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Bailian => "bailian",
+            Self::Edge => "edge",
+        }
+    }
+}
+
 /// `[translate]`：两条线路**共用**的翻译设置。
 ///
 /// 每条线路是否翻译、译成什么语言在 `[self] translate/target` 与
@@ -294,7 +315,10 @@ impl TranslateGranularity {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct TranslateConfig {
-    /// 翻译模型 ID；必须非空。
+    /// 翻译引擎：`bailian`（默认，百炼兼容端点）或 `edge`（微软网页翻译，无需 Key）。
+    pub provider: TranslateProvider,
+
+    /// 翻译模型 ID；`provider = "bailian"` 时必须非空。
     pub model: String,
 
     /// 翻译粒度，取值见 [`TranslateGranularity`]。
@@ -307,6 +331,7 @@ pub struct TranslateConfig {
 impl Default for TranslateConfig {
     fn default() -> Self {
         Self {
+            provider: TranslateProvider::Bailian,
             model: DEFAULT_TRANSLATE_MODEL.to_string(),
             granularity: DEFAULT_TRANSLATE_GRANULARITY,
             show_source: true,
@@ -749,9 +774,10 @@ impl AppConfig {
         Ok(())
     }
 
-    /// 校验 `[translate]`：模型必须有值（开关与目标语言在 `[self]` / `[others]`）。
+    /// 校验 `[translate]`：百炼翻译的模型必须有值（开关与目标语言在 `[self]` / `[others]`）。
     fn validate_translate(&self) -> Result<()> {
-        if self.translate.model.is_empty() {
+        if self.translate.provider == TranslateProvider::Bailian && self.translate.model.is_empty()
+        {
             bail!("配置项 [translate] model 不能为空");
         }
         Ok(())
@@ -795,12 +821,12 @@ impl AppConfig {
 
     /// 当前配置是否需要百炼 API Key。
     ///
-    /// 只有本地识别、且不翻译、不合成时才不需要：其余功能（云端识别、翻译、
-    /// TTS 与音色复刻）都要访问百炼。
+    /// 本地识别 + Edge 翻译 + 关闭 TTS 时不需要；云端识别、百炼翻译、TTS 与音色复刻
+    /// 都要访问百炼。
     pub fn requires_api_key(&self) -> bool {
         self.asr.provider == AsrProvider::Bailian
-            || self.local.translate
-            || self.others.translate
+            || (self.translate.provider == TranslateProvider::Bailian
+                && (self.local.translate || self.others.translate))
             || self.local.tts
     }
 
@@ -1227,6 +1253,11 @@ mod tests {
         assert_eq!(config.chunking.words, DEFAULT_CHUNK_WORDS);
         assert_eq!(config.translate.model, DEFAULT_TRANSLATE_MODEL);
         assert_eq!(
+            config.translate.provider,
+            TranslateProvider::Bailian,
+            "默认使用百炼翻译"
+        );
+        assert_eq!(
             config.translate.granularity,
             TranslateGranularity::Clause,
             "默认翻译粒度是标点即翻"
@@ -1370,6 +1401,62 @@ words = 10
     }
 
     #[test]
+    fn translate_provider_round_trips_and_rejects_unknown() {
+        let cloud = AppConfig::from_toml_str(
+            "[api]\nkey = \"sk-test\"\n[translate]\nprovider = \"bailian\"\n",
+        )
+        .unwrap();
+        assert_eq!(cloud.translate.provider, TranslateProvider::Bailian);
+        assert!(
+            !cloud
+                .to_toml_string()
+                .unwrap()
+                .contains("provider = \"bailian\""),
+            "默认值不应写回"
+        );
+
+        let default = AppConfig::from_toml_str("[api]\nkey = \"sk-test\"\n").unwrap();
+        assert_eq!(default.translate.provider, TranslateProvider::Bailian);
+        assert!(
+            !default.to_toml_string().unwrap().contains("provider"),
+            "默认值不应写回"
+        );
+
+        let edge = AppConfig::from_toml_str(
+            "[api]\nkey = \"sk-test\"\n[translate]\nprovider = \"edge\"\n",
+        )
+        .unwrap();
+        assert_eq!(edge.translate.provider, TranslateProvider::Edge);
+        assert!(
+            edge.to_toml_string()
+                .unwrap()
+                .contains("provider = \"edge\""),
+            "{:?}",
+            edge.to_toml_string()
+        );
+
+        let err = AppConfig::from_toml_str(
+            "[api]\nkey = \"sk-test\"\n[translate]\nprovider = \"openai\"\n",
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("provider"), "{err:#}");
+    }
+
+    #[test]
+    fn translate_model_is_required_only_for_bailian() {
+        let err =
+            AppConfig::from_toml_str("[api]\nkey = \"sk-test\"\n[translate]\nmodel = \"  \"\n")
+                .unwrap_err();
+        assert!(format!("{err:#}").contains("[translate] model"), "{err:#}");
+
+        let edge = AppConfig::from_toml_str(
+            "[api]\nkey = \"sk-test\"\n[translate]\nprovider = \"edge\"\nmodel = \"\"\n",
+        )
+        .unwrap();
+        assert_eq!(edge.translate.provider, TranslateProvider::Edge);
+    }
+
+    #[test]
     fn api_key_is_required_only_for_cloud_translate_or_tts() {
         let mut config = AppConfig::default();
         assert!(config.requires_api_key(), "默认开启 TTS，需要 Key");
@@ -1378,12 +1465,23 @@ words = 10
         assert!(!config.requires_api_key(), "纯本地识别不需要 Key");
 
         config.local.translate = true;
-        assert!(config.requires_api_key(), "翻译需要 Key");
+        assert!(config.requires_api_key(), "百炼翻译需要 Key");
         config.local.translate = false;
 
         config.others.translate = true;
-        assert!(config.requires_api_key(), "他人线路翻译也需要 Key");
+        assert!(config.requires_api_key(), "他人线路的百炼翻译也需要 Key");
         config.others.translate = false;
+
+        config.translate.provider = TranslateProvider::Edge;
+        config.local.translate = true;
+        assert!(!config.requires_api_key(), "Edge 翻译不需要 Key");
+        config.others.translate = true;
+        assert!(
+            !config.requires_api_key(),
+            "两条线路的 Edge 翻译都不需要 Key"
+        );
+        config.others.translate = false;
+        config.local.translate = false;
 
         config.asr.provider = AsrProvider::Bailian;
         assert!(config.requires_api_key(), "云端识别需要 Key");
